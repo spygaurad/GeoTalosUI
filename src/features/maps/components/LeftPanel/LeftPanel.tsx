@@ -6,7 +6,8 @@ import { Layers, ChevronLeft, ChevronRight, ChevronDown, Plus } from 'lucide-rea
 import { AnnotationSetPicker } from './AnnotationSetPicker';
 import { ReferenceLayersSection, isReferenceLayerOn } from './ReferenceLayersSection';
 import { UploadedLayersSection } from './UploadedLayersSection';
-import { PROTECTED_AREA_LEGEND } from '../../referenceLayerStyles';
+import { referenceLayerLegend } from '../../referenceLayerStyles';
+import { referenceLayersApi } from '@/lib/api/reference-layers';
 import type { AnnotationSet as ApiAnnotationSet, AnnotationClass } from '@/types/api';
 import {
   DndContext,
@@ -323,14 +324,23 @@ export function LeftPanel({
     }
     return sections;
   }, [layers, annotationSetById, legendClassMeta]);
-  const protectedAreasOn = isReferenceLayerOn('raisg_protected_areas');
+  const { data: referenceData } = useQuery({
+    queryKey: qk.referenceLayers.list(),
+    queryFn: referenceLayersApi.list,
+    staleTime: Infinity,
+  });
+  // Layers drawn in more than one colour (protected areas) get their own legend section.
+  const ruleLegends = (referenceData?.items ?? [])
+    .filter((l) => isReferenceLayerOn(l.name))
+    .map((l) => ({ name: l.name, title: l.title, rows: referenceLayerLegend(l.style) }))
+    .filter((l) => l.rows.length > 1);
   const hasLegendItems =
     loadedAnnotationLegendSections.length > 0 ||
     Object.entries(annotationsByLabel).length > 0 ||
     datasets.length > 0 ||
     trackedObjects.length > 0 ||
     alerts.length > 0 ||
-    protectedAreasOn;
+    ruleLegends.length > 0;
 
   // ── Build a hierarchical layer list for the "all layers" view ──
   // - Item layers (item-*) are nested inside their parent dataset card, not shown top-level
@@ -970,13 +980,13 @@ export function LeftPanel({
               </LegendSection>
             )}
 
-            {protectedAreasOn && (
-              <LegendSection title="Protected Areas">
-                {PROTECTED_AREA_LEGEND.map((item) => (
+            {ruleLegends.map((legend) => (
+              <LegendSection key={legend.name} title={legend.title}>
+                {legend.rows.map((item) => (
                   <LegendRow key={item.label} color={item.color} label={item.label} shape="square" />
                 ))}
               </LegendSection>
-            )}
+            ))}
 
             {!hasLegendItems && (
               <div style={{ padding: '20px 0', fontSize: 12, color: MC.textMuted, textAlign: 'center', fontStyle: 'italic' }}>

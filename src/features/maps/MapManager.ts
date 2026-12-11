@@ -9,6 +9,7 @@
  */
 
 import { referenceLayerStyle } from './referenceLayerStyles';
+import type { ReferenceLayerDefaultStyle } from '@/lib/api/reference-layers';
 import { createHeatmapLayer, HEATMAP_MAX_ZOOM } from './heatmapTileLayer';
 import type L from 'leaflet';
 import type { LayerConfig, LayerStyle } from './types';
@@ -1108,6 +1109,8 @@ export class MapManager {
     attribution?: string | null;
     minZoom: number;
     maxNativeZoom: number;
+    /** The layer's default style, from the API. */
+    defaults?: ReferenceLayerDefaultStyle | null;
     /** The user's overrides: colour and opacity of the boxes. */
     style?: { colour?: string; opacity?: number };
   }): L.Layer | null {
@@ -1119,7 +1122,7 @@ export class MapManager {
       minZoom: ref.minZoom,
       maxNativeZoom: ref.maxNativeZoom,
       attribution: ref.attribution ?? undefined,
-      vectorTileLayerStyles: { [ref.layerName]: referenceLayerStyle(ref.layerName, ref.style) },
+      vectorTileLayerStyles: { [ref.layerName]: referenceLayerStyle(ref.defaults, ref.style) },
     }) as L.Layer;
     this.withTileAuth(vg);
     return vg;
@@ -1143,7 +1146,12 @@ export class MapManager {
     weightRef?: number;
     countRef?: number;
     /** The box layer shown when zoomed in. Without it the heatmap shows at every zoom. */
-    boxes?: { tileUrl: string; layerName: string; style?: { colour?: string; opacity?: number } };
+    boxes?: {
+      tileUrl: string;
+      layerName: string;
+      defaults?: ReferenceLayerDefaultStyle | null;
+      style?: { colour?: string; opacity?: number };
+    };
   }): L.Layer | null {
     if (!this.L) return null;
     const { boxes, ...heat } = ref;

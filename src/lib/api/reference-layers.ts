@@ -20,8 +20,32 @@ export interface ReferenceLayer {
   default_weight?: string | null;
   /** Features per heatmap cluster drawn at full strength when counting. Null: the default. */
   count_max?: number | null;
+  /** Default map style. A user's override wins over it. */
+  style?: ReferenceLayerDefaultStyle | null;
   /** One point per polygon, for the heatmap. Null when the layer has none (yet). */
   density_tile_url: string | null;
+}
+
+export interface ReferenceLayerDefaultStyle {
+  colour: string;
+  weight: number;
+  /** Line opacity. */
+  opacity?: number;
+  fill?: boolean;
+  fill_opacity?: number;
+  /** Point radius. */
+  radius?: number;
+  /** Legend name of `colour`, for layers with colour rules. */
+  label?: string;
+  /** Applied to features whose `field` equals a value, or does not match a pattern. */
+  rules?: {
+    field: string;
+    equals?: string | number;
+    not_match?: string;
+    colour?: string;
+    weight?: number;
+    label?: string;
+  }[];
 }
 
 export interface ReferenceLayerAttribute {

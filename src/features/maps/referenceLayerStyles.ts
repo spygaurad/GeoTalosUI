@@ -1,8 +1,9 @@
 /**
- * One colour per public reference layer, so layers stay tellable apart when
- * several are on. Protected areas are split by category into strict protection
- * and sustainable use. Keys are the Martin source names from the API.
+ * Map styles of the public reference layers. The defaults come from the API
+ * (`ReferenceLayer.style`, set in the backend's catalog_seed.yaml), so a new
+ * layer needs no change here.
  */
+import type { ReferenceLayerDefaultStyle } from '@/lib/api/reference-layers';
 
 type VectorStyle = {
   weight: number;
@@ -14,56 +15,73 @@ type VectorStyle = {
   radius?: number;
 };
 
-export const REFERENCE_LAYER_COLORS: Record<string, string> = {
-  ramsar: '#1d4ed8',
-  cofopri: '#7e22ce',
-  raisg_protected_areas: '#15803d',
-  raisg_mining: '#c2410c',
-  gfw_mining: '#b91c1c',
-  gfw_logging: '#854d0e',
-  hydrorivers: '#0284c7',
-  mrds: '#be185d',
-  osm_roads: '#525252',
-  gadm: '#334155',
-  population: '#a21caf',
-  species: '#047857',
-};
 export const DEFAULT_REFERENCE_LAYER_COLOR = '#0e7490';
 
-// RAISG categories come in Spanish, Portuguese and English.
-const STRICT = /parque|santuario|monumento|reserva (biol|natural|ecol)|esta[cç][aã]o ecol|nature reserve|ref[uú]gio/i;
-const SUSTAINABLE_COLOR = '#65a30d';
-
-export const PROTECTED_AREA_LEGEND = [
-  { label: 'Strict protection', color: REFERENCE_LAYER_COLORS.raisg_protected_areas },
-  { label: 'Sustainable use', color: SUSTAINABLE_COLOR },
-];
-
-function polygon(color: string, fillOpacity = 0.2): VectorStyle {
-  return { weight: 1, color, fill: true, fillColor: color, fillOpacity, radius: 4 };
-}
+/** For layers the API sends no style for (uploaded layers). */
+const FALLBACK: ReferenceLayerDefaultStyle = {
+  colour: DEFAULT_REFERENCE_LAYER_COLOR,
+  weight: 1,
+  fill: true,
+  fill_opacity: 0.2,
+  radius: 4,
+};
 
 /** The user's overrides (from the API); anything left out keeps the default look. */
 export type StyleOverride = { colour?: string; opacity?: number };
 
-export function referenceLayerColour(name: string, override?: StyleOverride): string {
-  return override?.colour ?? REFERENCE_LAYER_COLORS[name] ?? DEFAULT_REFERENCE_LAYER_COLOR;
+export function referenceLayerColour(
+  defaults: ReferenceLayerDefaultStyle | null | undefined,
+  override?: StyleOverride,
+): string {
+  return override?.colour ?? defaults?.colour ?? DEFAULT_REFERENCE_LAYER_COLOR;
+}
+
+/** Legend rows of a layer drawn in more than one colour; empty for the rest. */
+export function referenceLayerLegend(
+  defaults: ReferenceLayerDefaultStyle | null | undefined,
+): { label: string; color: string }[] {
+  if (!defaults?.label) return [];
+  const extra = (defaults.rules ?? []).flatMap((r) =>
+    r.label && r.colour ? [{ label: r.label, color: r.colour }] : [],
+  );
+  return [{ label: defaults.label, color: defaults.colour }, ...extra];
 }
 
 /** Style (or style function) for Leaflet.VectorGrid's vectorTileLayerStyles. */
 export function referenceLayerStyle(
-  name: string,
+  defaults: ReferenceLayerDefaultStyle | null | undefined,
   override?: StyleOverride,
 ): VectorStyle | ((p?: Record<string, unknown>) => VectorStyle) {
-  const color = referenceLayerColour(name, override);
-  if (name === 'hydrorivers') return { weight: 1, color };
-  if (name === 'osm_roads') return { weight: 1.5, color, opacity: override?.opacity ?? 0.9 };
-  // Boundary lines, states drawn heavier than the units inside them.
-  if (name === 'gadm') return (p) => ({ weight: p?.level === 1 ? 1.6 : 0.6, color, opacity: override?.opacity ?? 0.8 });
-  if (name === 'mrds' || name === 'species') return { weight: 1, color, fill: true, fillColor: color, fillOpacity: override?.opacity ?? 0.8, radius: 3 };
-  // A chosen colour replaces the strict / sustainable split.
-  if (name === 'raisg_protected_areas' && !override?.colour) {
-    return (p) => polygon(STRICT.test(String(p?.categoria ?? '')) ? color : SUSTAINABLE_COLOR, override?.opacity);
-  }
-  return polygon(color, override?.opacity);
+  const base = defaults ?? FALLBACK;
+  const draw = (colour: string, weight: number): VectorStyle => {
+    if (base.fill) {
+      return {
+        weight,
+        color: colour,
+        fill: true,
+        fillColor: colour,
+        fillOpacity: override?.opacity ?? base.fill_opacity,
+        radius: base.radius,
+      };
+    }
+    // Lines: the opacity override applies only where the layer sets a line opacity.
+    return base.opacity === undefined
+      ? { weight, color: colour }
+      : { weight, color: colour, opacity: override?.opacity ?? base.opacity };
+  };
+  const colour = referenceLayerColour(base, override);
+  // A chosen colour replaces the colour rules.
+  const rules = (base.rules ?? [])
+    .filter((r) => r.weight !== undefined || !override?.colour)
+    .map((r) => ({ ...r, pattern: r.not_match ? new RegExp(r.not_match, 'i') : null }));
+  if (!rules.length) return draw(colour, base.weight);
+  return (p) => {
+    let style = { colour, weight: base.weight };
+    for (const rule of rules) {
+      const value = p?.[rule.field];
+      const hit = rule.pattern ? !rule.pattern.test(String(value ?? '')) : value === rule.equals;
+      if (hit) style = { colour: rule.colour ?? style.colour, weight: rule.weight ?? style.weight };
+    }
+    return draw(style.colour, style.weight);
+  };
 }

@@ -13,7 +13,7 @@ import {
 } from '@/lib/api/reference-layers';
 import { getMapManager } from '../../MapManager';
 import { MC } from '../../mapColors';
-import { PROTECTED_AREA_LEGEND, referenceLayerColour } from '../../referenceLayerStyles';
+import { referenceLayerColour, referenceLayerLegend } from '../../referenceLayerStyles';
 import { useIsCompact } from '@/hooks/use-mobile';
 
 /**
@@ -83,19 +83,20 @@ export function ReferenceLayersSection() {
         minZoom: 0,
         layerName: `${ref.name}_density`,
         tileUrl: density,
-        colour: referenceLayerColour(ref.name, style),
+        colour: referenceLayerColour(ref.style, style),
         opacity: style.opacity ?? 0.9,
         radius: style.heatmap?.radius ?? 18,
         weighted: !!weight,
         weightRef: ref.attributes.find((a) => a.name === weight)?.max ?? undefined,
         countRef: ref.count_max ?? undefined,
         // Only the colour carries over: the opacity slider in heatmap mode is the heatmap's.
-        boxes: { tileUrl: referenceLayersApi.tileUrlTemplate(ref), layerName: ref.name, style: { colour: style.colour } },
+        boxes: { tileUrl: referenceLayersApi.tileUrlTemplate(ref), layerName: ref.name, defaults: ref.style, style: { colour: style.colour } },
       });
     }
     return getMapManager().createReferenceLayer({
       ...base,
       tileUrl: referenceLayersApi.tileUrlTemplate(ref),
+      defaults: ref.style,
       style,
     });
   };
@@ -177,7 +178,8 @@ export function ReferenceLayersSection() {
         const style = styles[ref.name];
         const heatmapOn = style?.mode === 'heatmap' && !!ref.density_tile_url;
         const belowMinZoom = on && !heatmapOn && mapZoom !== undefined && mapZoom < ref.minzoom;
-        const colour = referenceLayerColour(ref.name, style);
+        const colour = referenceLayerColour(ref.style, style);
+        const legend = referenceLayerLegend(ref.style);
         const customised = !!style && Object.keys(style).length > 0;
         const open = settingsFor === ref.name;
         return (
@@ -206,8 +208,8 @@ export function ReferenceLayersSection() {
                 height: 10,
                 borderRadius: 2,
                 flexShrink: 0,
-                background: ref.name === 'raisg_protected_areas' && !style?.colour
-                  ? `linear-gradient(135deg, ${PROTECTED_AREA_LEGEND[0].color} 50%, ${PROTECTED_AREA_LEGEND[1].color} 50%)`
+                background: legend.length > 1 && !style?.colour
+                  ? `linear-gradient(135deg, ${legend[0].color} 50%, ${legend[1].color} 50%)`
                   : colour,
               }}
             />
