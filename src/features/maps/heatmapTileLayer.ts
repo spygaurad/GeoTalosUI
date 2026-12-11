@@ -1,6 +1,6 @@
 /**
  * Heatmap for dense reference layers, drawn from a point tileset (one point per
- * polygon, clustered at low zoom: see scripts/reference_layers/build_pmtiles.sh).
+ * polygon, clustered at low zoom: see scripts/reference_layers/recipes).
  * Each point is a soft blob; the blobs add up, then the summed alpha is coloured.
  * Much lighter than thousands of overlapping boxes, and it reads as "how much".
  *
