@@ -68,7 +68,7 @@
 		request_body {
 			max_size 60MB
 		}
-		encode gzip
+		encode zstd gzip
 		reverse_proxy {$BACKEND_HOST:10.1.53.192}:{$BACKEND_API_PORT:8010} {
 			transport http {
 				read_timeout 5m
@@ -76,11 +76,27 @@
 		}
 	}
 
+	# Build assets of the production bundle (hashed names, never change) straight from disk.
+	# Each release has a _next -> .next symlink so the URL path maps onto the files. When the
+	# file is not there (next dev), the request falls through to Next.js below.
+	@built {
+		path /_next/static/*
+		file {
+			root {$HOME}/geotalos/current
+		}
+	}
+	handle @built {
+		root * {$HOME}/geotalos/current
+		header Cache-Control "public, max-age=31536000, immutable"
+		encode zstd gzip
+		file_server
+	}
+
 	handle {
 		request_body {
 			max_size 2MB
 		}
-		encode gzip
+		encode zstd gzip
 		reverse_proxy 127.0.0.1:{$UI_PORT:3000}
 	}
 }
