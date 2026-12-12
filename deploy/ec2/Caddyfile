@@ -1,0 +1,86 @@
+# GeoTalos public proxy without root or Docker (EC2 test server, Caddy as a user process).
+# Same routing as nginx.conf.template:
+#   /api/v1/*        -> FastAPI on the backend host (private network)
+#   /<bucket>/...    -> MinIO on the backend host, presigned URLs (Host passed unchanged)
+#   everything else  -> Next.js on 127.0.0.1:3000
+#   ~/bin/caddy run --config Caddyfile
+{
+	admin off
+	auto_https off
+	servers {
+		trusted_proxies static private_ranges
+	}
+}
+
+:{$PUBLIC_PORT:4170} {
+	log {
+		output file {$HOME}/geotalos/logs/access.log {
+			roll_size 20MiB
+			roll_keep 5
+		}
+		format json
+	}
+
+	header {
+		X-Content-Type-Options nosniff
+		X-Frame-Options SAMEORIGIN
+		Referrer-Policy strict-origin-when-cross-origin
+		Permissions-Policy "camera=(), microphone=(), payment=()"
+		-Server
+	}
+
+	@storage path_regexp ^/(org-[0-9a-f-]{36}|awakeforest-exports|awakeforest-jobs)/
+	handle @storage {
+		# Caddy keeps the Host header, so MinIO's presigned signature matches.
+		reverse_proxy {$BACKEND_HOST:10.1.53.192}:{$BACKEND_STORAGE_PORT:8011} {
+			flush_interval -1
+			transport http {
+				read_timeout 15m
+				write_timeout 15m
+			}
+		}
+	}
+
+	handle /api/v1/reference-layers/uploads/* {
+		request_body {
+			max_size 110MB
+		}
+		reverse_proxy {$BACKEND_HOST:10.1.53.192}:{$BACKEND_API_PORT:8010} {
+			transport http {
+				read_timeout 10m
+				write_timeout 10m
+			}
+		}
+	}
+
+	handle /api/v1/reference-layers/ramsar/data {
+		request_body {
+			max_size 1GB
+		}
+		reverse_proxy {$BACKEND_HOST:10.1.53.192}:{$BACKEND_API_PORT:8010} {
+			transport http {
+				read_timeout 15m
+			}
+		}
+	}
+
+	handle /api/v1/* {
+		request_body {
+			max_size 60MB
+		}
+		encode gzip
+		reverse_proxy {$BACKEND_HOST:10.1.53.192}:{$BACKEND_API_PORT:8010} {
+			transport http {
+				read_timeout 5m
+			}
+		}
+	}
+
+	handle {
+		request_body {
+			max_size 2MB
+		}
+		encode gzip
+		reverse_proxy 127.0.0.1:{$UI_PORT:3000}
+	}
+}

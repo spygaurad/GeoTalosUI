@@ -19,7 +19,29 @@ Browser ──HTTP :4170──> nginx (EC2) ─┬─ /                 → ui-a
 | Headers | nosniff, SAMEORIGIN, strict-origin-when-cross-origin, Permissions-Policy; no Server version |
 | Logs | `~/geotalos-web/logs/access.log` (JSON), `error.log` |
 
-## One-time server setup (needs sudo once)
+## Running now: no Docker, no root (`start-nodocker.sh`, `Caddyfile`)
+
+The server has no Docker and no sudo, so the test site currently runs as the `prasais` user:
+
+| Process | tmux session | Listens on |
+|---|---|---|
+| `npm run dev -- -H localhost` in `~/geotalos/ui` (clone of this repo) | `geotalos-ui` | 127.0.0.1:3000 only |
+| Caddy 2.8.4 (`~/bin/caddy`, `~/geotalos/Caddyfile`), same routing as nginx | `geotalos-proxy` | 0.0.0.0:4170 |
+
+```bash
+ssh -i ~/.ssh/id_ed25519_ec2 prasais@52.91.111.214
+~/geotalos/start.sh               # start or restart both;  ~/geotalos/start.sh stop
+tmux attach -t geotalos-ui        # Next.js output (Ctrl-b d to leave)
+tail -f ~/geotalos/logs/access.log
+cd ~/geotalos/ui && git pull && ~/geotalos/start.sh     # update
+```
+
+`~/geotalos/ui/.env.local` holds the values of build.env and runtime.env (mode 600). Caddy has
+no rate limiting or caching built in; the Docker + nginx setup below adds those once Docker
+can be installed. Use `-H localhost`, not `-H 127.0.0.1`: `next dev` resets its own internal
+requests when bound to the bare IP.
+
+## One-time server setup for Docker (needs sudo once)
 
 ```bash
 scp -i ~/.ssh/id_ed25519_ec2 deploy/ec2/bootstrap.sh prasais@52.91.111.214:
