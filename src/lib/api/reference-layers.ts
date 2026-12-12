@@ -139,6 +139,13 @@ export interface CatalogSeedReport {
   missing_files: string[];
 }
 
+export interface ReferenceUploadStart {
+  layer_id: string;
+  upload_id: string;
+  part_size: number;
+  total_parts: number;
+}
+
 export type ReferenceLayerAdminUpdate = Partial<{
   title: string;
   description: string | null;
@@ -173,6 +180,40 @@ export const referenceLayersApi = {
   adminUpdateSource: (key: string, body: Partial<Omit<ReferenceSourceRecord, 'id' | 'key'>>) =>
     apiClient.patch(EP.referenceLayers.adminSource(key), { json: body }).json<ReferenceSourceRecord>(),
   adminSeed: () => apiClient.post(EP.referenceLayers.adminSeed).json<CatalogSeedReport>(),
+
+  /**
+   * Upload a .pmtiles file as a new public layer: start a multipart upload, send each part
+   * through the API (the browser never talks to object storage), then publish. The layer
+   * stays invisible until the file is validated; a bad file is rejected and the upload
+   * aborted. `onProgress` gets the fraction sent (0..1).
+   */
+  adminUpload: async (
+    file: File,
+    fields: { name: string; title: string; description?: string },
+    onProgress?: (fraction: number) => void,
+  ): Promise<ReferenceLayerAdmin> => {
+    const start = await apiClient
+      .post(EP.referenceLayers.uploads, { json: { ...fields, filename: file.name, file_size: file.size } })
+      .json<ReferenceUploadStart>();
+    try {
+      for (let n = 1; n <= start.total_parts; n++) {
+        const part = file.slice((n - 1) * start.part_size, n * start.part_size);
+        await apiClient.put(EP.referenceLayers.uploadPart(start.layer_id, n), {
+          body: part,
+          headers: { 'Content-Type': 'application/octet-stream' },
+          timeout: false,
+        });
+        onProgress?.(n / start.total_parts);
+      }
+      // Complete validates the whole file, which can take a while for a large one.
+      return await apiClient
+        .post(EP.referenceLayers.uploadComplete(start.layer_id), { timeout: false })
+        .json<ReferenceLayerAdmin>();
+    } catch (err) {
+      await apiClient.delete(EP.referenceLayers.upload(start.layer_id)).catch(() => {});
+      throw err;
+    }
+  },
 
   /** Absolute tile URL template for Leaflet. tile_url already starts with /api/v1. */
   tileUrlTemplate: (layer: ReferenceLayer) => absoluteTileUrl(layer.tile_url),

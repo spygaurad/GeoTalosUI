@@ -363,6 +363,10 @@ export const EP = {
     adminSources: 'reference-layers/admin/sources',
     adminSource: (key: string) => `reference-layers/admin/sources/${key}`,
     adminSeed: 'reference-layers/admin/seed',
+    uploads: 'reference-layers/uploads',
+    uploadPart: (layerId: string, n: number) => `reference-layers/uploads/${layerId}/parts/${n}`,
+    uploadComplete: (layerId: string) => `reference-layers/uploads/${layerId}/complete`,
+    upload: (layerId: string) => `reference-layers/uploads/${layerId}`,
   },
 
   bookmarks: {
