@@ -1,0 +1,203 @@
+# GeoTalos public proxy (EC2 test server). One port, plain HTTP for now:
+#   /                    -> Next.js (two containers)
+#   /api/v1/             -> FastAPI on the backend host (private network)
+#   /<bucket>/...        -> MinIO on the backend host, for presigned upload/download URLs
+# The backend is never reachable from the internet; only this proxy talks to it.
+# ${BACKEND_HOST} and the ports are filled in from the environment when the container
+# starts (nginx image templates, NGINX_ENVSUBST_OUTPUT_DIR=/etc/nginx).
+
+worker_processes auto;
+pid /tmp/nginx.pid;
+
+events {
+    worker_connections 2048;
+}
+
+http {
+    include       /etc/nginx/mime.types;
+    default_type  application/octet-stream;
+    server_tokens off;
+    sendfile      on;
+    tcp_nopush    on;
+    keepalive_timeout 30s;
+
+    log_format json escape=json '{"time":"$time_iso8601","ip":"$remote_addr","method":"$request_method",'
+        '"uri":"$request_uri","status":$status,"bytes":$body_bytes_sent,"rt":$request_time,'
+        '"upstream":"$upstream_addr","urt":"$upstream_response_time","cache":"$upstream_cache_status",'
+        '"ua":"$http_user_agent"}';
+    access_log /var/log/nginx/access.log json;
+    error_log  /var/log/nginx/error.log warn;
+
+    # ── Upstreams ────────────────────────────────────────────────────────────
+    upstream ui {
+        server ui-a:3000 max_fails=3 fail_timeout=10s;
+        server ui-b:3000 max_fails=3 fail_timeout=10s;
+        keepalive 16;
+    }
+    upstream api {
+        server ${BACKEND_HOST}:${BACKEND_API_PORT} max_fails=3 fail_timeout=10s;
+        keepalive 32;
+    }
+    upstream storage {
+        server ${BACKEND_HOST}:${BACKEND_STORAGE_PORT};
+        keepalive 8;
+    }
+
+    # ── Abuse limits (per client IP) ─────────────────────────────────────────
+    limit_req_zone  $binary_remote_addr zone=rl_api:10m     rate=20r/s;
+    limit_req_zone  $binary_remote_addr zone=rl_tiles:10m   rate=150r/s;
+    limit_req_zone  $binary_remote_addr zone=rl_auth:10m    rate=5r/s;
+    limit_req_zone  $binary_remote_addr zone=rl_upload:10m  rate=10r/s;
+    limit_conn_zone $binary_remote_addr zone=perip:10m;
+    limit_req_status  429;
+    limit_conn_status 429;
+
+    # ── Caches ───────────────────────────────────────────────────────────────
+    # Next.js build assets (hashed file names) and public reference-layer tiles only.
+    proxy_cache_path /var/cache/nginx/static levels=1:2 keys_zone=static:10m max_size=300m inactive=30d use_temp_path=off;
+    proxy_cache_path /var/cache/nginx/tiles  levels=1:2 keys_zone=tiles:20m  max_size=2g   inactive=7d  use_temp_path=off;
+
+    # Public tiles are only served from cache to signed-in requests; the rest reach the
+    # API, which answers 401.
+    map $http_authorization $no_auth {
+        ""      1;
+        default 0;
+    }
+
+    map $http_upgrade $connection_upgrade {
+        default upgrade;
+        ""      "";
+    }
+
+    gzip on;
+    gzip_comp_level 5;
+    gzip_min_length 1024;
+    gzip_vary on;
+    gzip_proxied any;
+    gzip_types text/plain text/css application/javascript application/json image/svg+xml application/geo+json;
+
+    server {
+        listen 80 default_server;
+        server_name _;
+
+        limit_conn perip 100;
+        client_max_body_size 2m;
+        client_body_timeout 60s;
+        include /etc/nginx/snippets/security-headers.conf;
+
+        location = /nginx-health {
+            access_log off;
+            add_header Content-Type text/plain;
+            return 200 "ok\n";
+        }
+
+        # ── Backend API ──────────────────────────────────────────────────────
+        # Public reference-layer tiles: identical for everyone, cached here.
+        location ~ ^/api/v1/reference-layers/[a-z0-9_]+/tiles/ {
+            include /etc/nginx/snippets/proxy-headers.conf;
+            proxy_set_header Connection "";
+            limit_req zone=rl_tiles burst=300 nodelay;
+            proxy_pass http://api;
+            proxy_cache tiles;
+            proxy_cache_key "$uri$is_args$args";
+            proxy_cache_bypass $no_auth;
+            proxy_no_cache $no_auth;
+            proxy_cache_lock on;
+            proxy_cache_use_stale error timeout updating http_502 http_503 http_504;
+            proxy_ignore_headers Set-Cookie;
+            include /etc/nginx/snippets/security-headers.conf;
+            add_header X-Cache $upstream_cache_status always;
+        }
+
+        # Other tiles (annotation sets, imagery, org uploads) are private: never cached here.
+        location ~ ^/api/v1/.+/tiles/ {
+            include /etc/nginx/snippets/proxy-headers.conf;
+            proxy_set_header Connection "";
+            limit_req zone=rl_tiles burst=300 nodelay;
+            proxy_pass http://api;
+            proxy_read_timeout 60s;
+        }
+
+        # Catalog tileset uploads: 50 MB parts streamed to the API.
+        location ~ ^/api/v1/reference-layers/uploads/ {
+            include /etc/nginx/snippets/proxy-headers.conf;
+            proxy_set_header Connection "";
+            limit_req zone=rl_upload burst=20;
+            client_max_body_size 110m;
+            proxy_request_buffering off;
+            proxy_read_timeout 600s;
+            proxy_send_timeout 600s;
+            proxy_pass http://api;
+        }
+
+        # Ramsar reload (platform admins, up to 1 GB of GeoJSON).
+        location = /api/v1/reference-layers/ramsar/data {
+            include /etc/nginx/snippets/proxy-headers.conf;
+            proxy_set_header Connection "";
+            limit_req zone=rl_upload burst=2;
+            client_max_body_size 1g;
+            proxy_request_buffering off;
+            proxy_read_timeout 900s;
+            proxy_send_timeout 900s;
+            proxy_pass http://api;
+        }
+
+        location /api/v1/ {
+            include /etc/nginx/snippets/proxy-headers.conf;
+            proxy_set_header Connection "";
+            limit_req zone=rl_api burst=60 nodelay;
+            # Vector layer uploads (GeoJSON/CSV) are capped at 50 MB by the API.
+            client_max_body_size 60m;
+            proxy_read_timeout 300s;
+            proxy_pass http://api;
+        }
+
+        # ── Object storage (presigned URLs signed for this host) ──────────────
+        # The Host header must reach MinIO unchanged or the signature does not match.
+        location ~ "^/(org-[0-9a-f-]{36}|awakeforest-exports|awakeforest-jobs)/" {
+            limit_req zone=rl_upload burst=50;
+            client_max_body_size 0;
+            proxy_request_buffering off;
+            proxy_buffering off;
+            proxy_read_timeout 900s;
+            proxy_send_timeout 900s;
+            include /etc/nginx/snippets/proxy-headers.conf;
+            proxy_set_header Connection "";
+            proxy_set_header Host $http_host;
+            proxy_pass http://storage;
+        }
+
+        # ── Frontend ─────────────────────────────────────────────────────────
+        location ^~ /_next/static/ {
+            include /etc/nginx/snippets/proxy-headers.conf;
+            proxy_set_header Connection "";
+            proxy_set_header Host $http_host;
+            proxy_pass http://ui;
+            proxy_cache static;
+            proxy_cache_valid 200 30d;
+            proxy_cache_lock on;
+            include /etc/nginx/snippets/security-headers.conf;
+            proxy_hide_header Cache-Control;
+            add_header Cache-Control "public, max-age=31536000, immutable" always;
+            add_header X-Cache $upstream_cache_status always;
+        }
+
+        # Next.js server routes (Clerk session sync, Clerk webhook).
+        location /api/ {
+            limit_req zone=rl_auth burst=20 nodelay;
+            include /etc/nginx/snippets/proxy-headers.conf;
+            proxy_set_header Connection "";
+            proxy_set_header Host $http_host;
+            proxy_pass http://ui;
+        }
+
+        location / {
+            limit_req zone=rl_api burst=100 nodelay;
+            include /etc/nginx/snippets/proxy-headers.conf;
+            proxy_set_header Host $http_host;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection $connection_upgrade;
+            proxy_pass http://ui;
+        }
+    }
+}

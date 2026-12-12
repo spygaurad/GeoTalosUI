@@ -3,7 +3,10 @@ import { headers } from 'next/headers';
 import { NextResponse } from 'next/server';
 
 const WEBHOOK_SECRET = process.env.CLERK_WEBHOOK_SECRET;
-const BACKEND_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8011/api/v1';
+// Server-side calls go straight to the backend on the private network when
+// BACKEND_INTERNAL_URL is set (deploy/ec2), instead of back out through the public proxy.
+const BACKEND_URL =
+  process.env.BACKEND_INTERNAL_URL ?? process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8011/api/v1';
 const INTERNAL_API_KEY = process.env.INTERNAL_API_KEY;
 
 // Clerk events we care about — anything else is ignored
