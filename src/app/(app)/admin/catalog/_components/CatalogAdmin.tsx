@@ -13,7 +13,8 @@ import {
 import { qk } from '@/lib/query-keys';
 
 /**
- * Platform admin area for the public reference catalog: every layer's labels,
+ * Platform admin area for the public reference catalog: uploading .pmtiles files,
+ * every layer's labels,
  * descriptor, default style, source and visibility, every source's licence and
  * commercial-use verdict, and the manifest seed. The API refuses all of it (403)
  * for anyone but admins of the platform organization, so this page asks the
@@ -102,6 +103,19 @@ export function CatalogAdmin() {
           {seed.isPending ? 'Seeding…' : 'Seed from manifest'}
         </button>
       </div>
+
+      <UploadCard
+        onUploaded={async (seedAfter) => {
+          if (seedAfter) {
+            try {
+              setReport(await referenceLayersApi.adminSeed());
+            } catch (err) {
+              toast.error(`Uploaded, but the seed failed: ${await apiDetail(err)}`);
+            }
+          }
+          refresh();
+        }}
+      />
 
       {report && (
         <div style={{ ...card, marginBottom: 16, fontSize: 12 }}>
@@ -302,6 +316,86 @@ function SourceEditor({ source, onSaved }: { source: ReferenceSourceRecord; onSa
           {save.isPending ? 'Saving…' : 'Save source'}
         </button>
       </div>
+    </div>
+  );
+}
+
+/** Layer name from a file name: "RAISG Mining.pmtiles" -> "raisg_mining". */
+function nameFromFile(filename: string): string {
+  return filename
+    .replace(/\.pmtiles$/i, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 63);
+}
+
+function UploadCard({ onUploaded }: { onUploaded: (seedAfter: boolean) => Promise<void> }) {
+  const [file, setFile] = useState<File | null>(null);
+  const [name, setName] = useState('');
+  const [title, setTitle] = useState('');
+  const [seedAfter, setSeedAfter] = useState(true);
+  const [progress, setProgress] = useState<number | null>(null);
+
+  const pick = (f: File | null) => {
+    setFile(f);
+    if (!f) return;
+    const n = nameFromFile(f.name);
+    setName(n);
+    setTitle(n.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()));
+  };
+
+  const upload = useMutation({
+    mutationFn: async () => {
+      if (!file) throw new Error('Pick a .pmtiles file');
+      setProgress(0);
+      return referenceLayersApi.adminUpload(file, { name, title }, setProgress);
+    },
+    onSuccess: async (layer) => {
+      toast.success(`Published ${layer.name}`);
+      setFile(null);
+      setProgress(null);
+      await onUploaded(seedAfter);
+    },
+    onError: async (err) => {
+      setProgress(null);
+      toast.error(`Upload failed: ${await apiDetail(err)}`);
+    },
+  });
+
+  const mib = file ? (file.size / 1024 ** 2).toFixed(0) : null;
+  return (
+    <div style={{ ...card, marginBottom: 16 }}>
+      <div style={{ fontSize: 11, fontWeight: 700, color: C.muted, marginBottom: 8 }}>UPLOAD A TILESET</div>
+      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(200px, 2fr) 1fr 1fr auto', gap: 8, alignItems: 'center' }}>
+        <input
+          type="file"
+          accept=".pmtiles"
+          disabled={upload.isPending}
+          onChange={(e) => pick(e.target.files?.[0] ?? null)}
+          style={{ fontSize: 12 }}
+        />
+        <input style={input} placeholder="name (a-z, 0-9, _)" value={name} onChange={(e) => setName(e.target.value)} disabled={upload.isPending} />
+        <input style={input} placeholder="Title" value={title} onChange={(e) => setTitle(e.target.value)} disabled={upload.isPending} />
+        <button type="button" style={button} disabled={!file || !name || !title || upload.isPending} onClick={() => upload.mutate()}>
+          {upload.isPending ? `Uploading ${Math.round((progress ?? 0) * 100)}%` : 'Upload'}
+        </button>
+      </div>
+      <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: C.muted, marginTop: 8 }}>
+        <input type="checkbox" checked={seedAfter} onChange={(e) => setSeedAfter(e.target.checked)} />
+        Then load its source, descriptor and style from the manifest (catalog_seed.yaml). This also
+        puts the manifest values back on every other layer.
+      </label>
+      <div style={{ fontSize: 11, color: C.muted, marginTop: 4 }}>
+        {mib ? `${file?.name}, ${mib} MiB. ` : ''}
+        Use the manifest name (e.g. raisg_mining, or raisg_mining_density for its heatmap) so the
+        seed recognises it. The file is checked before the layer is published.
+      </div>
+      {progress !== null && (
+        <div style={{ height: 4, background: C.border, borderRadius: 2, marginTop: 8 }}>
+          <div style={{ width: `${Math.round(progress * 100)}%`, height: '100%', background: C.accent, borderRadius: 2 }} />
+        </div>
+      )}
     </div>
   );
 }
