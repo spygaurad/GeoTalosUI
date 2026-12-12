@@ -16,11 +16,13 @@ MODE=${MODE:-$([ -f "$ROOT/current/server.js" ] && echo prod || echo dev)}
 
 if [ "$MODE" = prod ]; then
   # Secrets and server-side settings (CLERK_SECRET_KEY, INTERNAL_API_KEY, BACKEND_INTERNAL_URL).
-  ui_cmd="set -a; . $ROOT/ui.env; set +a; NODE_ENV=production PORT=3000 HOSTNAME=127.0.0.1 exec node server.js"
+  # HOSTNAME=localhost (resolves to 127.0.0.1 here, so still private): Clerk's middleware
+  # rewrites each request to its own URL, and Next proxies that to itself unless the host
+  # matches the one it was started with, which hangs and resets.
+  ui_cmd="set -a; . $ROOT/ui.env; set +a; NODE_ENV=production PORT=3000 HOSTNAME=localhost exec node server.js"
   ui_dir="$ROOT/current"
 else
-  # -H localhost, not 127.0.0.1: next dev makes internal requests to localhost and resets
-  # them when bound to the bare IP. localhost resolves to 127.0.0.1 here, so it stays private.
+  # -H localhost for the same reason as HOSTNAME above.
   ui_cmd="exec npm run dev -- -H localhost"
   ui_dir="$ROOT/ui"
 fi
