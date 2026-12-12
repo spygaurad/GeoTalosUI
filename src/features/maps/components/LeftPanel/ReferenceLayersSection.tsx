@@ -9,6 +9,8 @@ import {
   referenceLayersApi,
   type ReferenceLayer,
   type ReferenceLayerAttribute,
+  type ReferenceLayerFilter,
+  type ReferenceLayerSource,
   type ReferenceLayerStyle,
 } from '@/lib/api/reference-layers';
 import { getMapManager } from '../../MapManager';
@@ -17,9 +19,11 @@ import { referenceLayerColour, referenceLayerLegend } from '../../referenceLayer
 import { useIsCompact } from '@/hooks/use-mobile';
 
 /**
- * Global, read-only reference layers (static tilesets shared by every
+ * Global, read-only reference layers from the public catalog (shared by every
  * organization). Toggling adds or removes a VectorGrid directly on the map;
  * the credit line goes to Leaflet's attribution control.
+ * Styles and filters are the project's (project_layers): a change saves to the
+ * project and adds the layer to it; the catalog's default style is the fallback.
  * Layers are tracked outside the component so a panel remount (e.g. crossing
  * the compact breakpoint) keeps them; leaving the editor destroys the map and
  * the layers with it, and isOn() then reads false.
@@ -34,19 +38,27 @@ export function isReferenceLayerOn(name: string): boolean {
   return !!(layer && map?.hasLayer(layer));
 }
 
-export function ReferenceLayersSection() {
+export function ReferenceLayersSection({ projectId }: { projectId: string }) {
   const { data } = useQuery({
     queryKey: qk.referenceLayers.list(),
     queryFn: referenceLayersApi.list,
     staleTime: Infinity,
   });
-  const { data: stylesData } = useQuery({
-    queryKey: qk.referenceLayers.styles(),
-    queryFn: referenceLayersApi.styles,
+  const linksKey = qk.referenceLayers.projectLinks(projectId);
+  const { data: links } = useQuery({
+    queryKey: linksKey,
+    queryFn: () => referenceLayersApi.projectLinks(projectId),
     staleTime: Infinity,
+    enabled: !!projectId,
   });
   const queryClient = useQueryClient();
-  const styles = stylesData?.items ?? {};
+  const linked = new Set((links ?? []).map((l) => l.name));
+  const styles: Record<string, ReferenceLayerStyle> = Object.fromEntries(
+    (links ?? []).map((l) => [l.name, l.style_override]),
+  );
+  const filters: Record<string, ReferenceLayerFilter | null> = Object.fromEntries(
+    (links ?? []).map((l) => [l.name, l.filter]),
+  );
   const [settingsFor, setSettingsFor] = useState<string | null>(null);
   const saveTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   const isCompact = useIsCompact();
@@ -90,7 +102,13 @@ export function ReferenceLayersSection() {
         weightRef: ref.attributes.find((a) => a.name === weight)?.max ?? undefined,
         countRef: ref.count_max ?? undefined,
         // Only the colour carries over: the opacity slider in heatmap mode is the heatmap's.
-        boxes: { tileUrl: referenceLayersApi.tileUrlTemplate(ref), layerName: ref.name, defaults: ref.style, style: { colour: style.colour } },
+        boxes: {
+          tileUrl: referenceLayersApi.tileUrlTemplate(ref),
+          layerName: ref.name,
+          defaults: ref.style,
+          style: { colour: style.colour },
+          filter: filters[ref.name],
+        },
       });
     }
     return getMapManager().createReferenceLayer({
@@ -98,6 +116,7 @@ export function ReferenceLayersSection() {
       tileUrl: referenceLayersApi.tileUrlTemplate(ref),
       defaults: ref.style,
       style,
+      filter: filters[ref.name],
     });
   };
 
@@ -114,28 +133,56 @@ export function ReferenceLayersSection() {
     setToggleVersion((v) => v + 1);
   };
 
-  /** Apply a style change now, and save it for the organization a moment later. */
+  /** Show the project's style in the cache at once (the save follows). */
+  const setCachedStyle = (ref: ReferenceLayer, next: ReferenceLayerStyle) => {
+    const now = new Date().toISOString();
+    const rest = (links ?? []).filter((l) => l.name !== ref.name);
+    const current = (links ?? []).find((l) => l.name === ref.name);
+    queryClient.setQueryData(linksKey, [
+      ...rest,
+      current
+        ? { ...current, style_override: next }
+        : {
+            project_id: projectId, reference_layer_id: ref.id, name: ref.name,
+            style_override: next, filter: null, added_at: now, updated_at: now,
+          },
+    ]);
+  };
+
+  const saveStyle = (ref: ReferenceLayer, next: ReferenceLayerStyle) =>
+    referenceLayersApi.setProjectStyle(projectId, ref.name, next).catch(() => {
+      toast.error('Could not save the layer style for this project. Members and admins can change it.');
+      queryClient.invalidateQueries({ queryKey: linksKey });
+    });
+
+  /** Apply a style change now, and save it for the project a moment later. */
   const changeStyle = (ref: ReferenceLayer, next: ReferenceLayerStyle) => {
-    queryClient.setQueryData(qk.referenceLayers.styles(), { items: { ...styles, [ref.name]: next } });
+    setCachedStyle(ref, next);
     redraw(ref, next);
     clearTimeout(saveTimers.current.get(ref.name));
-    saveTimers.current.set(
-      ref.name,
-      setTimeout(() => {
-        referenceLayersApi.setStyle(ref.name, next).catch(() => {
-          toast.error('Could not save the layer style. Members and admins can change it.');
-          queryClient.invalidateQueries({ queryKey: qk.referenceLayers.styles() });
-        });
-      }, 400),
-    );
+    saveTimers.current.set(ref.name, setTimeout(() => void saveStyle(ref, next), 400));
   };
 
   const resetStyle = (ref: ReferenceLayer) => {
     clearTimeout(saveTimers.current.get(ref.name));
-    const { [ref.name]: _dropped, ...rest } = styles;
-    queryClient.setQueryData(qk.referenceLayers.styles(), { items: rest });
+    setCachedStyle(ref, {});
     redraw(ref, undefined);
-    referenceLayersApi.resetStyle(ref.name).catch(() => toast.error('Could not reset the layer style.'));
+    void saveStyle(ref, {});
+  };
+
+  const addToProject = (ref: ReferenceLayer) => {
+    setCachedStyle(ref, styles[ref.name] ?? {});
+    void saveStyle(ref, styles[ref.name] ?? {});
+  };
+
+  const removeFromProject = (ref: ReferenceLayer) => {
+    clearTimeout(saveTimers.current.get(ref.name));
+    queryClient.setQueryData(linksKey, (links ?? []).filter((l) => l.name !== ref.name));
+    redraw(ref, undefined);
+    referenceLayersApi.removeFromProject(projectId, ref.name).catch(() => {
+      toast.error('Could not remove the layer from this project.');
+      queryClient.invalidateQueries({ queryKey: linksKey });
+    });
   };
 
   const toggle = (ref: ReferenceLayer) => {
@@ -163,17 +210,13 @@ export function ReferenceLayersSection() {
     // In the compact bottom sheet, Leaflet's scale bar (z 1000) sits over the
     // sheet's last rows; the extra bottom padding keeps these rows above it.
     <div role="group" aria-label="Reference layers" style={{ padding: isCompact ? '8px 0 48px' : '8px 0 4px' }}>
-      <div style={{
-        padding: '4px 10px 6px',
-        fontSize: 9,
-        fontWeight: 700,
-        letterSpacing: '0.1em',
-        textTransform: 'uppercase',
-        color: MC.sectionLabel,
-      }}>
-        Reference layers
-      </div>
-      {data.items.map((ref) => {
+      {[
+        { title: 'This project', items: data.items.filter((r) => linked.has(r.name)) },
+        { title: linked.size ? 'Public catalog' : 'Reference layers', items: data.items.filter((r) => !linked.has(r.name)) },
+      ].filter((g) => g.items.length).map((group) => (
+      <div key={group.title}>
+      <div style={SECTION_LABEL}>{group.title}</div>
+      {group.items.map((ref) => {
         const on = isReferenceLayerOn(ref.name);
         const style = styles[ref.name];
         const heatmapOn = style?.mode === 'heatmap' && !!ref.density_tile_url;
@@ -232,19 +275,77 @@ export function ReferenceLayersSection() {
             </button>
           </label>
           {open && (
-            <StyleControls
-              attributes={ref.attributes}
-              hasHeatmap={!!ref.density_tile_url}
-              defaultWeight={ref.default_weight ?? null}
-              style={style}
-              colour={colour}
-              onChange={(next) => changeStyle(ref, next)}
-              onReset={() => resetStyle(ref)}
-            />
+            <>
+              <StyleControls
+                attributes={ref.attributes}
+                hasHeatmap={!!ref.density_tile_url}
+                defaultWeight={ref.default_weight ?? null}
+                style={style}
+                colour={colour}
+                onChange={(next) => changeStyle(ref, next)}
+                onReset={() => resetStyle(ref)}
+              />
+              <div style={{ padding: '0 12px 8px 34px', display: 'grid', gap: 6 }}>
+                {ref.source && <SourceInfo source={ref.source} />}
+                <button
+                  type="button"
+                  onClick={() => (linked.has(ref.name) ? removeFromProject(ref) : addToProject(ref))}
+                  style={{ ...ROW, background: 'none', border: 'none', cursor: 'pointer', textDecoration: 'underline', padding: 0 }}
+                >
+                  {linked.has(ref.name) ? 'Remove from this project' : 'Add to this project'}
+                </button>
+              </div>
+            </>
           )}
           </div>
         );
       })}
+      </div>
+      ))}
+    </div>
+  );
+}
+
+const SECTION_LABEL = {
+  padding: '4px 10px 6px',
+  fontSize: 9,
+  fontWeight: 700,
+  letterSpacing: '0.1em',
+  textTransform: 'uppercase',
+  color: MC.sectionLabel,
+} as const;
+
+const COMMERCIAL_LABEL: Record<ReferenceLayerSource['commercial'], string> = {
+  yes: 'Commercial use allowed',
+  no: 'Non-commercial use only',
+  unclear: 'Commercial use not confirmed',
+};
+
+/** Publisher, licence and what it allows, from the catalog. */
+function SourceInfo({ source }: { source: ReferenceLayerSource }) {
+  const terms = source.license.terms_url;
+  return (
+    <div style={{ fontSize: 10, color: MC.textMuted, lineHeight: 1.4 }}>
+      <div>
+        Source:{' '}
+        {source.url ? (
+          <a href={source.url} target="_blank" rel="noreferrer" style={{ color: 'inherit' }}>{source.publisher}</a>
+        ) : source.publisher}
+        {source.version ? `, ${source.version}` : ''}
+      </div>
+      <div>
+        Licence:{' '}
+        {terms ? (
+          <a href={terms} target="_blank" rel="noreferrer" style={{ color: 'inherit' }}>
+            {source.license.spdx ?? 'terms'}
+          </a>
+        ) : (source.license.spdx ?? 'see source')}
+        {' · '}
+        <span style={{ color: source.commercial === 'no' ? '#b91c1c' : undefined }}>
+          {COMMERCIAL_LABEL[source.commercial]}
+        </span>
+      </div>
+      {source.access === 'restricted' && <div>Access is restricted: request the data from the publisher.</div>}
     </div>
   );
 }

@@ -815,7 +815,7 @@ export function LeftPanel({
               </div>
             )}
 
-            <ReferenceLayersSection />
+            <ReferenceLayersSection projectId={projectId} />
             <UploadedLayersSection />
           </>
         )}

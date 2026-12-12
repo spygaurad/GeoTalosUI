@@ -9,7 +9,7 @@
  */
 
 import { referenceLayerStyle } from './referenceLayerStyles';
-import type { ReferenceLayerDefaultStyle } from '@/lib/api/reference-layers';
+import type { ReferenceLayerDefaultStyle, ReferenceLayerFilter } from '@/lib/api/reference-layers';
 import { createHeatmapLayer, HEATMAP_MAX_ZOOM } from './heatmapTileLayer';
 import type L from 'leaflet';
 import type { LayerConfig, LayerStyle } from './types';
@@ -1113,6 +1113,8 @@ export class MapManager {
     defaults?: ReferenceLayerDefaultStyle | null;
     /** The user's overrides: colour and opacity of the boxes. */
     style?: { colour?: string; opacity?: number };
+    /** The project's attribute filter: other features are not drawn. */
+    filter?: ReferenceLayerFilter | null;
   }): L.Layer | null {
     const vectorGrid = this.loadVectorGrid();
     if (!vectorGrid) return null;
@@ -1122,7 +1124,7 @@ export class MapManager {
       minZoom: ref.minZoom,
       maxNativeZoom: ref.maxNativeZoom,
       attribution: ref.attribution ?? undefined,
-      vectorTileLayerStyles: { [ref.layerName]: referenceLayerStyle(ref.defaults, ref.style) },
+      vectorTileLayerStyles: { [ref.layerName]: referenceLayerStyle(ref.defaults, ref.style, ref.filter) },
     }) as L.Layer;
     this.withTileAuth(vg);
     return vg;
@@ -1151,6 +1153,7 @@ export class MapManager {
       layerName: string;
       defaults?: ReferenceLayerDefaultStyle | null;
       style?: { colour?: string; opacity?: number };
+      filter?: ReferenceLayerFilter | null;
     };
   }): L.Layer | null {
     if (!this.L) return null;

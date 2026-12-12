@@ -107,7 +107,9 @@ export const qk = {
 
   referenceLayers: {
     list: () => ['reference-layers'] as const,
-    styles: () => ['reference-layers', 'styles'] as const,
+    projectLinks: (projectId: string) => ['reference-layers', 'project', projectId] as const,
+    admin: () => ['reference-layers', 'admin'] as const,
+    sources: () => ['reference-layers', 'sources'] as const,
   },
 
   stac: {

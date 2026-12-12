@@ -3,7 +3,7 @@
  * (`ReferenceLayer.style`, set in the backend's catalog_seed.yaml), so a new
  * layer needs no change here.
  */
-import type { ReferenceLayerDefaultStyle } from '@/lib/api/reference-layers';
+import type { ReferenceLayerDefaultStyle, ReferenceLayerFilter } from '@/lib/api/reference-layers';
 
 type VectorStyle = {
   weight: number;
@@ -47,8 +47,32 @@ export function referenceLayerLegend(
   return [{ label: defaults.label, color: defaults.colour }, ...extra];
 }
 
+/** Drawn for features a filter leaves out (VectorGrid has no "skip this feature"). */
+const HIDDEN: VectorStyle = { weight: 0, color: 'transparent', opacity: 0, fill: false, fillOpacity: 0, radius: 0 };
+
+/** Does a feature pass the project's filter? Every listed attribute must match. */
+export function passesFilter(filter: ReferenceLayerFilter, p?: Record<string, unknown>): boolean {
+  return Object.entries(filter).every(([attr, rule]) => {
+    const value = p?.[attr];
+    if (Array.isArray(rule)) return rule.some((v) => String(v) === String(value ?? ''));
+    const n = Number(value);
+    if (value === undefined || value === null || Number.isNaN(n)) return false;
+    return (rule.min === undefined || n >= rule.min) && (rule.max === undefined || n <= rule.max);
+  });
+}
+
 /** Style (or style function) for Leaflet.VectorGrid's vectorTileLayerStyles. */
 export function referenceLayerStyle(
+  defaults: ReferenceLayerDefaultStyle | null | undefined,
+  override?: StyleOverride,
+  filter?: ReferenceLayerFilter | null,
+): VectorStyle | ((p?: Record<string, unknown>) => VectorStyle) {
+  const style = unfilteredStyle(defaults, override);
+  if (!filter || !Object.keys(filter).length) return style;
+  return (p) => (passesFilter(filter, p) ? (typeof style === 'function' ? style(p) : style) : HIDDEN);
+}
+
+function unfilteredStyle(
   defaults: ReferenceLayerDefaultStyle | null | undefined,
   override?: StyleOverride,
 ): VectorStyle | ((p?: Record<string, unknown>) => VectorStyle) {

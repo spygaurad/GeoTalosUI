@@ -355,8 +355,14 @@ export const EP = {
 
   referenceLayers: {
     list: 'reference-layers',
-    styles: 'reference-layers/styles',
-    style: (name: string) => `reference-layers/${name}/style`,
+    sources: 'reference-layers/sources',
+    projectLinks: (projectId: string) => `projects/${projectId}/reference-layers`,
+    projectLink: (projectId: string, name: string) => `projects/${projectId}/reference-layers/${name}`,
+    admin: 'reference-layers/admin',
+    adminLayer: (name: string) => `reference-layers/${name}`,
+    adminSources: 'reference-layers/admin/sources',
+    adminSource: (key: string) => `reference-layers/admin/sources/${key}`,
+    adminSeed: 'reference-layers/admin/seed',
   },
 
   bookmarks: {
