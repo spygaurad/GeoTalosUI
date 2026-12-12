@@ -1,6 +1,12 @@
 import { apiClient, API_BASE } from './client';
 import { EP } from './endpoints';
 
+/** One tileset inside a vector layer's tiles, with its attribute fields {name: type}. */
+export interface ReferenceVectorLayer {
+  id: string;
+  fields?: Record<string, string>;
+}
+
 /** Global, read-only layer from the public catalog (same for every organization). */
 export interface ReferenceLayer {
   id: string;
@@ -9,9 +15,18 @@ export interface ReferenceLayer {
   description: string | null;
   /** HTML credit line from the tileset metadata (licence requirement). */
   attribution: string | null;
+  license: string | null;
+  source_url: string | null;
+  /** pmtiles (file in object storage) or postgis (live from the database) */
+  kind: 'pmtiles' | 'postgis';
+  /** mvt for vector tiles; png/jpeg/webp/avif for raster */
+  format: string;
+  geometry_type: 'Point' | 'LineString' | 'Polygon' | 'Mixed' | null;
   minzoom: number;
   maxzoom: number;
   bounds: [number, number, number, number] | null;
+  /** Layer ids inside the vector tiles and their attribute fields. Null for raster. */
+  vector_layers: ReferenceVectorLayer[] | null;
   /** API-relative path with literal {z}/{x}/{y} placeholders. */
   tile_url: string;
   geometry: 'polygon' | 'line' | 'point' | null;

@@ -94,6 +94,16 @@ export function useMapSync(): void {
               mm.restyleAnnotationLayer(id, curr);
             }
           }
+          if (
+            curr.type === 'reference'
+            && curr.tileFormat === 'mvt'
+            && (curr.style !== old.style || curr.reference !== old.reference)
+          ) {
+            // Reference MVT layers capture their style, filter and heatmap at creation,
+            // so a change = rebuild.
+            mm.removeLayer(id);
+            mm.addLayer(curr);
+          }
           if (curr.zIndex !== old.zIndex) mm.setLayerZIndex(id, curr.zIndex);
 
           if (curr.tileUrl !== old.tileUrl) {

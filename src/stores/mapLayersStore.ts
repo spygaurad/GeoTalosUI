@@ -10,13 +10,17 @@ import type {
   PendingAnnotation,
   BandSelection,
   AoiTimelineFrame,
+  AoiCompareSideStatus,
   AnnotationFilter,
+  ReferenceLayerMeta,
 } from '@/features/maps/types';
 import { DEFAULT_ANNOTATION_FILTER } from '@/features/maps/types';
 import type { RenderingConfig } from '@/types/api';
 import type { DatasetItem } from '@/types/api';
 import type { GeoJSONGeometry } from '@/types/geo';
 import { annotationSetsApi } from '@/lib/api/annotation-sets';
+import { referenceLayersApi, type ReferenceLayer } from '@/lib/api/reference-layers';
+import { defaultReferenceStyle, isVectorReference, referenceLayerKey, toReferenceMeta } from '@/features/maps/utils/referenceLayer';
 import { buildTileUrlFromConfig } from '@/features/maps/utils/datasetItemLayer';
 import { getNextZIndex, resetZIndex } from './layerZIndex';
 import { useInteractiveStore } from '@/features/maps/interactive/store';
@@ -46,6 +50,7 @@ import {
   DEFAULT_ALERT_STYLE,
   DEFAULT_TILE_SERVICE_STYLE,
   DEFAULT_AOI_STYLE,
+  DEFAULT_REFERENCE_STYLE,
 } from '@/features/maps/types';
 
 const DEFAULT_STYLES: Record<LayerType, LayerStyle> = {
@@ -54,6 +59,7 @@ const DEFAULT_STYLES: Record<LayerType, LayerStyle> = {
   tracking: DEFAULT_TRACKING_STYLE,
   alert: DEFAULT_ALERT_STYLE,
   aoi: DEFAULT_AOI_STYLE,
+  reference: DEFAULT_REFERENCE_STYLE,
 };
 
 interface MapLayersState {
@@ -115,6 +121,24 @@ interface MapLayersState {
     tileUrl?: string;
   }) => string;
   removeAnnotationSetLayer: (setId: string) => void;
+  /**
+   * Add a public reference layer to the map as a normal layer entry (left panel card,
+   * style/attribute panels, saved with the map). Returns its store id; a no-op if present.
+   */
+  addReferenceLayer: (
+    ref: ReferenceLayer,
+    opts?: {
+      visible?: boolean;
+      opacity?: number;
+      zIndex?: number;
+      name?: string;
+      style?: Partial<LayerStyle>;
+      /** Project settings (filter, heatmap) merged over the catalog description. */
+      meta?: Partial<ReferenceLayerMeta>;
+    },
+  ) => string;
+  /** Update a reference layer's project settings (filter, heatmap); the map layer is rebuilt. */
+  setReferenceMeta: (id: string, patch: Partial<ReferenceLayerMeta>) => void;
   aoiAnnotationSetBindings: Record<string, string[]>;
   bindAnnotationSetToStacItem: (stacItemId: string, setId: string) => void;
   unbindAnnotationSetFromStacItem: (stacItemId: string, setId: string) => void;
@@ -272,6 +296,24 @@ interface MapLayersState {
   /** Set (or clear) the lower-bound threshold — applies live during playback. */
   setAoiTimelineThreshold: (threshold: number | null) => void;
   setAoiTimelineShowAnnotations: (show: boolean) => void;
+  /**
+   * AOI compare slider: a divider inside the AOI with one source on each side.
+   * A source is 'basemap' (whatever basemap is selected) or a dataset id.
+   * Compare is active when both sides are set.
+   */
+  aoiCompareEnabled: boolean;
+  aoiCompareLeft: string | null;
+  aoiCompareRight: string | null;
+  /** Divider position as a fraction (0..1) of the AOI's west→east extent. */
+  aoiComparePos: number;
+  /** What each side currently shows (which item, how far from the frame date). */
+  aoiCompareStatus: { left: AoiCompareSideStatus | null; right: AoiCompareSideStatus | null };
+  /** Optional exact item (STAC id) per side; null = nearest to the playback date. */
+  aoiComparePins: { left: string | null; right: string | null };
+  setAoiComparePin: (side: 'left' | 'right', stacItemId: string | null) => void;
+  setAoiCompareSides: (left: string | null, right: string | null) => void;
+  setAoiComparePos: (pos: number) => void;
+  setAoiCompareStatus: (status: { left: AoiCompareSideStatus | null; right: AoiCompareSideStatus | null }) => void;
   /** Bumped when AOI child layer band/preset changes to trigger sync re-render of current frame */
   aoiRenderVersion: number;
   bumpAoiRenderVersion: () => void;
@@ -339,6 +381,12 @@ export const useMapLayersStore = create<MapLayersState>()(
     aoiTimelineIndexBands: {},
     aoiTimelineThreshold: null,
     aoiTimelineShowAnnotations: true,
+    aoiCompareEnabled: false,
+    aoiCompareLeft: null,
+    aoiCompareRight: null,
+    aoiComparePos: 0.5,
+    aoiCompareStatus: { left: null, right: null },
+    aoiComparePins: { left: null, right: null },
     aoiRenderVersion: 0,
     timelineEnabled: false,
     timelineDatasetId: null,
@@ -389,6 +437,12 @@ export const useMapLayersStore = create<MapLayersState>()(
         aoiTimelineIndexBands: {},
         aoiTimelineThreshold: null,
         aoiTimelineShowAnnotations: true,
+        aoiCompareEnabled: false,
+        aoiCompareLeft: null,
+        aoiCompareRight: null,
+        aoiComparePos: 0.5,
+        aoiCompareStatus: { left: null, right: null },
+        aoiComparePins: { left: null, right: null },
         aoiRenderVersion: 0,
         timelineEnabled: false,
         timelineDatasetId: null,
@@ -578,6 +632,11 @@ export const useMapLayersStore = create<MapLayersState>()(
             rIdx = rc.bands[0]?.index ?? 1;
             gIdx = rc.bands[1]?.index ?? 2;
             bIdx = rc.bands[2]?.index ?? 3;
+            // Prefer the dataset's default RGB preset (e.g. natural colour 3,2,1 for
+            // Sentinel-2 B2..B12) over raw band order, which would put blue in red.
+            const presetBidx = rc.presets?.[rc.default_preset]?.params?.asset_bidx;
+            const m = typeof presetBidx === 'string' ? presetBidx.match(/\|(\d+),(\d+),(\d+)$/) : null;
+            if (m) { rIdx = Number(m[1]); gIdx = Number(m[2]); bIdx = Number(m[3]); }
             aoiBandSelection = { r: rIdx, g: gIdx, b: bIdx };
           }
 
@@ -594,8 +653,20 @@ export const useMapLayersStore = create<MapLayersState>()(
               tileParams.set('rescale', `${Math.round(p2)},${Math.round(p98)}`);
             }
           }
+          // Single-band class rasters (segmentation masks): read band 1 and use the
+          // schema's class colors from the very first render, not the server default.
+          const classMapCfg = rc?.class_map;
+          if (classMapCfg && !tileParams.has('asset_bidx')) {
+            tileParams.set('asset_bidx', 'data|1');
+          }
           tileParams.set('bbox', bboxStr);
-          const tileUrl = `${tilePath}?${tileParams.toString()}`;
+          let tileUrl = `${tilePath}?${tileParams.toString()}`;
+          if (classMapCfg) {
+            const { buildSegmentationColormapForMap, applyColormapToTileUrl } =
+              await import('@/features/maps/utils/segmentationColormap');
+            const cmap = await buildSegmentationColormapForMap(classMapCfg);
+            if (cmap) tileUrl = applyColormapToTileUrl(tileUrl, cmap);
+          }
 
           console.log(`[AOI] Final tile URL: ${tileUrl}`);
 
@@ -768,6 +839,9 @@ export const useMapLayersStore = create<MapLayersState>()(
       aoiTimelineIndexId: null,
       aoiTimelineIndexBands: {},
       aoiTimelineThreshold: null,
+      aoiCompareEnabled: false,
+      aoiCompareStatus: { left: null, right: null },
+      aoiComparePins: { left: null, right: null },
     }),
 
     setAoiTimelineFrames: (frames) => set({ aoiTimelineFrames: frames, aoiTimelineIndex: 0 }),
@@ -811,6 +885,18 @@ export const useMapLayersStore = create<MapLayersState>()(
     }),
     setAoiTimelineThreshold: (threshold) => set({ aoiTimelineThreshold: threshold }),
     setAoiTimelineShowAnnotations: (show) => set({ aoiTimelineShowAnnotations: show }),
+    setAoiCompareSides: (left, right) => set({
+      aoiCompareLeft: left,
+      aoiCompareRight: right,
+      aoiCompareEnabled: !!left && !!right,
+      aoiCompareStatus: { left: null, right: null },
+      aoiComparePins: { left: null, right: null },
+    }),
+    setAoiComparePin: (side, stacItemId) => set((st) => ({
+      aoiComparePins: { ...st.aoiComparePins, [side]: stacItemId },
+    })),
+    setAoiComparePos: (pos) => set({ aoiComparePos: Math.min(1, Math.max(0, pos)) }),
+    setAoiCompareStatus: (status) => set({ aoiCompareStatus: status }),
     bumpAoiRenderVersion: () => set((s) => ({ aoiRenderVersion: s.aoiRenderVersion + 1 })),
 
     // ── Existing other actions (unchanged) ───────────────────────────────────
@@ -974,6 +1060,43 @@ export const useMapLayersStore = create<MapLayersState>()(
       void datasetId; // reserved for dataset-level attachment metadata
       return id;
     },
+
+    addReferenceLayer: (ref, opts) => {
+      const id = referenceLayerKey(ref.id);
+      if (get().layers[id]) return id;
+      const vector = isVectorReference(ref);
+      const meta = toReferenceMeta(ref);
+      set((s) => ({
+        layers: {
+          ...s.layers,
+          [id]: {
+            id,
+            name: opts?.name ?? ref.title,
+            type: 'reference' as const,
+            sourceType: 'reference_layer' as const,
+            visible: opts?.visible ?? true,
+            opacity: opts?.opacity ?? 1,
+            style: { ...defaultReferenceStyle(ref.geometry_type, ref.style), ...opts?.style },
+            zIndex: opts?.zIndex ?? getNextZIndex(),
+            tileFormat: vector ? ('mvt' as const) : ('raster' as const),
+            mvtLayerName: vector ? meta.vectorLayerIds[0] ?? ref.name : undefined,
+            tileUrl: referenceLayersApi.tileUrlTemplate(ref),
+            tileMinZoom: ref.minzoom,
+            tileMaxZoom: ref.maxzoom,
+            bounds: ref.bounds,
+            reference: { ...meta, ...opts?.meta },
+          },
+        },
+      }));
+      return id;
+    },
+
+    setReferenceMeta: (id, patch) =>
+      set((s) => {
+        const layer = s.layers[id];
+        if (!layer?.reference) return {};
+        return { layers: { ...s.layers, [id]: { ...layer, reference: { ...layer.reference, ...patch } } } };
+      }),
 
     removeAnnotationSetLayer: (setId) => {
       const id = `annset-${setId}`;

@@ -13,6 +13,7 @@ import {
 import { useMapLayersStore } from '@/stores/mapLayersStore';
 import { MC, MAP_Z } from '../../mapColors';
 import { getIndexDef } from '../../modules/timeline/indices';
+import { AoiCompareControls } from '../RightPanel/AoiCompareControls';
 
 const SPEED_OPTIONS = [
   { label: '0.5x', value: 4000 },
@@ -245,7 +246,9 @@ export function TimelinePanel() {
         pct,
         label: timeExtent.span < 2 * 86400000
           ? d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })
-          : d.toLocaleDateString('en-GB', { month: 'short', year: '2-digit' }),
+          : d.toLocaleDateString('en-GB', timeExtent.span > 2 * 365 * 86400000
+            ? { year: 'numeric' }
+            : { month: 'short', year: 'numeric' }),
       });
     }
     return result;
@@ -307,6 +310,21 @@ export function TimelinePanel() {
             <X size={14} />
           </button>
         </div>
+
+        {/* ── Compare slider (AOI timeline) — always visible ── */}
+        {isAoiMode && (
+          <div style={{ padding: '6px 12px', borderBottom: `1px solid ${MC.navBorder}` }}>
+            <AoiCompareControls
+              tone="nav"
+              datasets={aoiDatasetIds.map((id) => {
+                const child = Object.values(layers).find(
+                  (l) => l.parentAoiId === aoiAoiId && l.sourceDatasetId === id,
+                );
+                return { id, name: (child?.name ?? id).replace(/ \(in .*\)$/, '') };
+              })}
+            />
+          </div>
+        )}
 
         {/* ── Filter row ── */}
         {showFilters && (
@@ -419,13 +437,16 @@ export function TimelinePanel() {
             borderBottom: `1px solid ${MC.navBorder}`, flexWrap: 'wrap',
           }}>
             {aoiDatasetIds.map((dsId) => {
-              const dsLayer = layers[dsId];
+              const dsLayer = layers[dsId] ?? Object.values(layers).find(
+                (l) => l.parentAoiId === aoiAoiId && l.sourceDatasetId === dsId,
+              );
+              const dsName = dsLayer?.name?.replace(/ \(in .*\)$/, '');
               const color = datasetColorMap.get(dsId) ?? MC.navText;
               return (
                 <div key={dsId} style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                   <div style={{ width: 6, height: 6, borderRadius: '50%', background: color, flexShrink: 0 }} />
-                  <span style={{ fontSize: 9, color: MC.navTextMuted, maxWidth: 80, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {dsLayer?.name ?? dsId.slice(0, 8)}
+                  <span title={dsName} style={{ fontSize: 9, color: MC.navTextMuted, maxWidth: 160, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {dsName ?? dsId.slice(0, 8)}
                   </span>
                 </div>
               );

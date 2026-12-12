@@ -44,6 +44,7 @@ import { useModeLock } from '../interactive/lock';
 import { LibraryPanel } from './LibraryPanel';
 import { ScaleBar } from '@/components/map/ScaleBar';
 import { TimelinePanel } from './TimelinePanel';
+import { useReferenceLayerSync } from '../hooks/useReferenceLayerSync';
 
 // ─── Leaflet components — always ssr: false ────────────────────────────────────
 const LeafletMap = dynamic(() => import('@/components/map/LeafletMap'), {
@@ -171,6 +172,7 @@ export function MapEditorShell({ workspaceId, projectId, mapId }: MapEditorShell
   const initLayer = useMapLayersStore((s) => s.initLayer);
   const removeLayer = useMapLayersStore((s) => s.removeLayer);
   const setBackendLayerId = useMapLayersStore((s) => s.setBackendLayerId);
+  useReferenceLayerSync(mapId, mapData?.layers);
   const setLayerTileConfig = useMapLayersStore((s) => s.setLayerTileConfig);
   const setLayerVisible = useMapLayersStore((s) => s.setLayerVisible);
   const setLayerOpacity = useMapLayersStore((s) => s.setLayerOpacity);
@@ -253,6 +255,7 @@ export function MapEditorShell({ workspaceId, projectId, mapId }: MapEditorShell
         if (bl.source_type === 'annotation_set' && bl.annotation_set_id) return `annset-${bl.annotation_set_id}`;
         if (bl.source_config?.aoi_type === 'bbox') return (bl.source_config.layer_id as string) ?? null;
         if (bl.source_type === 'stac_item' && bl.stac_item_id) return `item-${bl.stac_item_id}`;
+        if (bl.source_type === 'reference_layer' && bl.reference_layer_id) return `ref-${bl.reference_layer_id}`;
         return bl.dataset_id ?? bl.id ?? null;
       }).filter(Boolean) as string[]
     );
@@ -261,6 +264,9 @@ export function MapEditorShell({ workspaceId, projectId, mapId }: MapEditorShell
     mapData.layers
       .sort((a, b) => a.z_index - b.z_index)
       .forEach((bl) => {
+        // Reference layers are restored by useReferenceLayerSync (needs the catalog).
+        if (bl.source_type === 'reference_layer') return;
+
         // Handle annotation_set layers differently
         if (bl.source_type === 'annotation_set' && bl.annotation_set_id) {
           const layerId = `annset-${bl.annotation_set_id}`;

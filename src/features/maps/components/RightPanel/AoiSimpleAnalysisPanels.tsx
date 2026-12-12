@@ -14,6 +14,7 @@ import type { GeoJSONGeometry } from '@/types/geo';
 import type { Dataset } from '@/types/api';
 import { MC } from '../../mapColors';
 import { AnalysisDetailHeader } from './AnalysisDetailHeader';
+import { AoiCompareControls } from './AoiCompareControls';
 import { BandSelectRow, PanelField, PanelSelect } from './PanelControls';
 import {
   SPECTRAL_INDICES,
@@ -186,6 +187,16 @@ export function AoiTemporalPanel({
           <ThresholdSlider def={indexDef} threshold={threshold} onChange={setThreshold} />
         </div>
       )}
+
+      {/* ── Compare slider: pick what shows on each side of the divider ── */}
+      <div style={{ marginBottom: 10, padding: '8px 10px', border: `1px solid ${MC.border}`, borderRadius: 6 }}>
+        <div style={{ fontSize: 11, fontWeight: 600, color: MC.text, marginBottom: 6 }}>Compare slider</div>
+        <AoiCompareControls datasets={selectedDatasets.map((d) => ({ id: d.id, name: d.name }))} />
+        <p style={{ fontSize: 10, color: MC.textMuted, margin: '6px 0 0' }}>
+          The divider appears inside the AOI once playback starts. For datasets, the item closest to the
+          playback date is shown on that side.
+        </p>
+      </div>
 
       <button
         onClick={() => temporalMut.mutate()}

@@ -15,8 +15,13 @@
 
 import { useEffect, useRef } from 'react';
 import { useMapLayersStore } from '@/stores/mapLayersStore';
+import type { AoiCompareSideStatus } from '@/features/maps/types';
 import { datasetsApi } from '@/lib/api/datasets';
 import { getMapManager } from '@/features/maps/MapManager';
+import {
+  buildSegmentationColormapForMap,
+  applyColormapToTileUrl,
+} from '@/features/maps/utils/segmentationColormap';
 import {
   getIndexDef,
   buildThresholdColormap,
@@ -24,6 +29,31 @@ import {
 } from '@/features/maps/modules/timeline/indices';
 
 const AOI_PREFETCH = 3;
+
+/**
+ * Discrete class colormaps (value→RGBA) for segmentation-mask AOI layers, keyed by
+ * the layer's class_map. applyAoiChildRendering is synchronous, so the colormap
+ * (which needs the schema's class styles from the API) is primed ahead of time.
+ */
+const classColormapCache = new Map<string, string>();
+const classMapKey = (cm: unknown) => JSON.stringify(cm);
+
+async function primeClassColormaps(layerIds: Iterable<string>): Promise<void> {
+  const layers = useMapLayersStore.getState().layers;
+  const pending: Promise<void>[] = [];
+  for (const id of layerIds) {
+    const cm = layers[id]?.renderingConfig?.class_map;
+    if (!cm) continue;
+    const key = classMapKey(cm);
+    if (classColormapCache.has(key)) continue;
+    pending.push(
+      buildSegmentationColormapForMap(cm).then((cmap) => {
+        if (cmap) classColormapCache.set(key, cmap);
+      }),
+    );
+  }
+  await Promise.all(pending);
+}
 
 /**
  * Apply rendering config + bbox clip to a tile URL for an AOI child layer.
@@ -135,6 +165,14 @@ function applyAoiChildRendering(baseUrl: string, childLayerId: string): string {
     tileUrl = `${tilePath}?${tileParams.toString()}`;
   }
 
+  // Segmentation masks (e.g. flood maps): use the schema's class colors instead
+  // of the auto palette the preset carries.
+  const classMap = layer.renderingConfig?.class_map;
+  if (classMap) {
+    const cmap = classColormapCache.get(classMapKey(classMap));
+    if (cmap) tileUrl = applyColormapToTileUrl(tileUrl, cmap);
+  }
+
   return tileUrl;
 }
 
@@ -161,6 +199,7 @@ export function useAoiTimelineSync(): void {
         indexId: s.aoiTimelineIndexId,
         indexBands: s.aoiTimelineIndexBands,
         threshold: s.aoiTimelineThreshold,
+        compare: `${s.aoiCompareEnabled}|${s.aoiCompareLeft}|${s.aoiCompareRight}|${s.aoiComparePins.left}|${s.aoiComparePins.right}`,
       }),
       async ({ idx, frames, enabled, datasetIds, aoiId }) => {
         if (!enabled || frames.length === 0 || datasetIds.length === 0) return;
@@ -169,7 +208,17 @@ export function useAoiTimelineSync(): void {
 
         // Did the frame index advance, or only the render params change?
         const idxChanged = idx !== lastIdxRef.current;
+        // First render after the timeline opens: nothing has been preloaded yet, so the
+        // frame must be applied directly (a fade-in would show the layer's stale creation
+        // URL, or the NEXT frame once it finishes preloading).
+        const firstRender = lastIdxRef.current === -1;
         lastIdxRef.current = idx;
+        const shouldFade = (layerId: string) =>
+          idxChanged && !firstRender && mm.hasAoiDoubleBuffer(layerId);
+        const renderInPlace = (layerId: string, url: string) => {
+          if (mm.hasAoiDoubleBuffer(layerId)) mm.setAoiDoubleBufferUrl(layerId, url);
+          else mm.setTileLayerUrl(layerId, url);
+        };
 
         const seq = ++aoiFetchRef.current;
         const mm = getMapManager();
@@ -183,6 +232,88 @@ export function useAoiTimelineSync(): void {
         }
         const layerIdForDataset = (dsId: string) =>
           aoiChildLayerByDatasetId.get(dsId) ?? dsId;
+
+        // Class colormaps must be ready before any tile URL is built below.
+        await primeClassColormaps(aoiChildLayerByDatasetId.values());
+        if (aoiFetchRef.current !== seq) return;
+
+        // ── Compare slider: one source on each side of the divider ─────────────────
+        // Each dataset shows the item the user pinned, or else the item NEAREST to the
+        // current frame's date, so datasets with different acquisition dates can be
+        // compared. A dataset the user picked is always shown; the status line says how
+        // far its item is from the frame date.
+        if (store.aoiCompareEnabled) {
+          const NEAR_DAYS = 45;
+          const frameMs = new Date(frame.datetime).getTime();
+          const status: { left: AoiCompareSideStatus | null; right: AoiCompareSideStatus | null } = {
+            left: null, right: null,
+          };
+          const used = new Set<string>();
+          try {
+            for (const side of ['left', 'right'] as const) {
+              const src = side === 'left' ? store.aoiCompareLeft : store.aoiCompareRight;
+              if (!src) continue;
+              if (src === 'basemap') {
+                status[side] = { label: 'Basemap', state: 'basemap', datetime: null, deltaDays: null };
+                continue;
+              }
+              const layerId = layerIdForDataset(src);
+              const label = (store.layers[layerId]?.name ?? src).replace(/ \(in .*\)$/, '');
+
+              const pin = store.aoiComparePins[side];
+              let best: { stacItemId: string; datetime: string; delta: number } | null = null;
+              for (const f of frames) {
+                const it = f.items.find(
+                  (i) => i.datasetId === src && (!pin || i.stacItemId === pin),
+                );
+                if (!it) continue;
+                const delta = (new Date(f.datetime).getTime() - frameMs) / 86_400_000;
+                if (!best || Math.abs(delta) < Math.abs(best.delta)) {
+                  best = { stacItemId: it.stacItemId, datetime: f.datetime, delta };
+                }
+              }
+
+              if (!best) {
+                status[side] = { label, state: 'none', datetime: null, deltaDays: null };
+                continue;
+              }
+
+              const cacheKey = `${src}:${best.stacItemId}`;
+              let baseUrl = aoiTileCacheRef.current.get(cacheKey);
+              if (!baseUrl) {
+                const cfg = await datasetsApi.getItemTileConfigByStacId(src, best.stacItemId);
+                if (aoiFetchRef.current !== seq) return;
+                baseUrl = cfg.tile_url_template;
+                if (baseUrl) aoiTileCacheRef.current.set(cacheKey, baseUrl);
+              }
+              if (!baseUrl) {
+                status[side] = { label, state: 'none', datetime: null, deltaDays: null };
+                continue;
+              }
+              renderInPlace(layerId, applyAoiChildRendering(baseUrl, layerId));
+              used.add(layerId);
+              status[side] = {
+                label,
+                state: pin
+                  ? 'pinned'
+                  : Math.abs(best.delta) < 1 ? 'matched' : Math.abs(best.delta) <= NEAR_DAYS ? 'near' : 'far',
+                datetime: best.datetime,
+                deltaDays: Math.round(best.delta),
+              };
+            }
+          } catch {
+            return; // keep what is on screen
+          }
+
+          const live = useMapLayersStore.getState();
+          for (const dsId of datasetIds) {
+            const lid = layerIdForDataset(dsId);
+            const want = used.has(lid);
+            if (live.layers[lid] && live.layers[lid].visible !== want) live.setLayerVisible(lid, want);
+          }
+          live.setAoiCompareStatus(status);
+          return;
+        }
 
         try {
           if (frame.items.length === 1) {
@@ -201,15 +332,15 @@ export function useAoiTimelineSync(): void {
               const childLayerId = layerIdForDataset(datasetId);
               const finalUrl = applyAoiChildRendering(baseUrl, childLayerId);
 
-              if (idxChanged && mm.hasAoiDoubleBuffer(childLayerId)) {
+              if (shouldFade(childLayerId)) {
                 // commitAoiFrame handles all cases:
                 // true  → fade started, OR tiles loading (pending-commit, auto-fades on load)
                 // false → crossfade in progress; skip this advance to avoid interrupting it
                 mm.commitAoiFrame(childLayerId);
               } else {
-                // Frame unchanged (render-param edit) or no buffer → re-render
+                // First frame, frame unchanged (render-param edit) or no buffer → render
                 // the current frame in place with the new params.
-                mm.setTileLayerUrl(childLayerId, finalUrl);
+                renderInPlace(childLayerId, finalUrl);
               }
             }
 
@@ -241,10 +372,10 @@ export function useAoiTimelineSync(): void {
               const primaryLayerId = layerIdForDataset(primaryDsId);
               const finalMosaicUrl = applyAoiChildRendering(mosaicUrl, primaryLayerId);
 
-              if (idxChanged && mm.hasAoiDoubleBuffer(primaryLayerId)) {
+              if (shouldFade(primaryLayerId)) {
                 mm.commitAoiFrame(primaryLayerId);
               } else {
-                mm.setTileLayerUrl(primaryLayerId, finalMosaicUrl);
+                renderInPlace(primaryLayerId, finalMosaicUrl);
               }
 
               for (const dsId of datasetIds) {
@@ -351,7 +482,8 @@ export function useAoiTimelineSync(): void {
           a.renderMode === b.renderMode &&
           a.indexId === b.indexId &&
           a.indexBands === b.indexBands &&
-          a.threshold === b.threshold,
+          a.threshold === b.threshold &&
+          a.compare === b.compare,
       },
     );
 
@@ -388,6 +520,8 @@ export function useAoiTimelineSync(): void {
           }
         }
 
+        // Preloaded URLs are built synchronously, so make sure class colormaps exist first.
+        void primeClassColormaps(aoiChildLayerByDatasetId.values()).then(() => {
         for (let frameIdx = 0; frameIdx < frames.length; frameIdx++) {
           const frame = frames[frameIdx];
           const isSecondFrame = frameIdx === 1;
@@ -455,6 +589,33 @@ export function useAoiTimelineSync(): void {
             }
           }
         }
+        });
+      },
+    );
+    return unsub;
+  }, []);
+
+  // ── AOI compare slider: keep divider overlay + clip-paths in sync with the store ──
+  useEffect(() => {
+    const mm = getMapManager();
+    const unsub = useMapLayersStore.subscribe(
+      (s) => ({
+        enabled: s.aoiCompareEnabled,
+        pos: s.aoiComparePos,
+        left: s.aoiCompareLeft,
+        right: s.aoiCompareRight,
+        timelineOn: s.aoiTimelineEnabled,
+        aoiId: s.aoiTimelineAoiId,
+      }),
+      () => mm.syncAoiCompare(),
+      {
+        equalityFn: (a, b) =>
+          a.enabled === b.enabled &&
+          a.pos === b.pos &&
+          a.left === b.left &&
+          a.right === b.right &&
+          a.timelineOn === b.timelineOn &&
+          a.aoiId === b.aoiId,
       },
     );
     return unsub;

@@ -36,7 +36,9 @@ export function buildSegmentationColormap(
 ): string | null {
   const byId = new Map(classes.map((c) => [c.id, c]));
   const colormap: Record<string, [number, number, number, number]> = {};
+  const hidden = new Set(classMap.hidden_values ?? []);
   for (const [value, classId] of Object.entries(classMap.value_class_map ?? {})) {
+    if (hidden.has(value)) continue;
     colormap[value] = classFillRgba(byId.get(classId));
   }
   if (Object.keys(colormap).length === 0) return null;

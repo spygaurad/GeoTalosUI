@@ -4,10 +4,10 @@ import { useState, useCallback, useMemo, useEffect } from 'react';
 import { useQueryClient, useQuery } from '@tanstack/react-query';
 import { Layers, ChevronLeft, ChevronRight, ChevronDown, Plus } from 'lucide-react';
 import { AnnotationSetPicker } from './AnnotationSetPicker';
-import { ReferenceLayersSection, isReferenceLayerOn } from './ReferenceLayersSection';
+import { ReferenceLayersSection } from './ReferenceLayersSection';
 import { UploadedLayersSection } from './UploadedLayersSection';
 import { referenceLayerLegend } from '../../referenceLayerStyles';
-import { referenceLayersApi } from '@/lib/api/reference-layers';
+import { useProjectReferenceLayers } from '../../hooks/useProjectReferenceLayers';
 import type { AnnotationSet as ApiAnnotationSet, AnnotationClass } from '@/types/api';
 import {
   DndContext,
@@ -324,18 +324,24 @@ export function LeftPanel({
     }
     return sections;
   }, [layers, annotationSetById, legendClassMeta]);
-  const { data: referenceData } = useQuery({
-    queryKey: qk.referenceLayers.list(),
-    queryFn: referenceLayersApi.list,
-    staleTime: Infinity,
-  });
-  // Layers drawn in more than one colour (protected areas) get their own legend section.
-  const ruleLegends = (referenceData?.items ?? [])
-    .filter((l) => isReferenceLayerOn(l.name))
-    .map((l) => ({ name: l.name, title: l.title, rows: referenceLayerLegend(l.style) }))
+  useProjectReferenceLayers(projectId);
+  // Reference layers on this map, with the colour each is drawn in. A layer still drawn with
+  // the catalog's colour rules (protected areas) gets a legend section of its own instead.
+  const referenceOnMap = Object.values(layers)
+    .filter((l) => l.type === 'reference' && l.reference)
+    .sort((a, b) => a.zIndex - b.zIndex);
+  const ruleLegends = referenceOnMap
+    .map((l) => {
+      const defaults = l.reference?.defaultStyle;
+      const rows = defaults && l.style.color === defaults.colour ? referenceLayerLegend(defaults) : [];
+      return { name: l.id, title: l.name ?? l.reference?.title ?? l.id, rows };
+    })
     .filter((l) => l.rows.length > 1);
+  const referenceLegendItems = referenceOnMap.filter((l) => !ruleLegends.some((r) => r.name === l.id));
+
   const hasLegendItems =
     loadedAnnotationLegendSections.length > 0 ||
+    referenceLegendItems.length > 0 ||
     Object.entries(annotationsByLabel).length > 0 ||
     datasets.length > 0 ||
     trackedObjects.length > 0 ||
@@ -688,6 +694,10 @@ export function LeftPanel({
                         // which previously fell through to a local-only removeLayer
                         // and never hit the backend.
                         handleRemove = () => onRemoveAnnotationSet(annSetId);
+                      } else if (layer.type === 'reference') {
+                        // Reference layers are global: removing one only takes it off this map
+                        // (useReferenceLayerSync deletes the saved map-layer row).
+                        handleRemove = () => removeLayer(id);
                       } else if (isAnnotationSetLayer || layer.type === 'tracking' || layer.type === 'alert') {
                         // Fall back to removeLayer for annotation sets, tracking, alerts
                         handleRemove = () => removeLayer(id);
@@ -956,6 +966,20 @@ export function LeftPanel({
               <LegendSection title="Annotations">
                 {Object.entries(annotationsByLabel).map(([label, items]) => (
                   <LegendRow key={label} color={MC.accent} label={label} count={items.length} shape="circle" />
+                ))}
+              </LegendSection>
+            )}
+
+            {referenceLegendItems.length > 0 && (
+              <LegendSection title="Reference layers">
+                {referenceLegendItems.map((l) => (
+                  <LegendRow
+                    key={l.id}
+                    color={l.reference?.format === 'mvt' ? l.style.fillColor : MC.textMuted}
+                    label={l.name ?? l.reference?.title ?? l.id}
+                    description={l.reference?.license ? `Licence: ${l.reference.license}` : undefined}
+                    shape={l.reference?.geometryType === 'Point' ? 'circle' : 'square'}
+                  />
                 ))}
               </LegendSection>
             )}

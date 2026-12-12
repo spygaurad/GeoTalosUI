@@ -5,6 +5,8 @@ import { X } from 'lucide-react';
 import { useMapLayersStore } from '@/stores/mapLayersStore';
 import { FeaturePropertiesPanel } from './FeaturePropertiesPanel';
 import { LayerStylePanel } from './LayerStylePanel';
+import { ReferenceLayerPanel } from './ReferenceLayerPanel';
+import { ReferenceFeaturePanel } from './ReferenceFeaturePanel';
 import { NewAnnotationPanel } from './NewAnnotationPanel';
 import { MeasurementPanel } from './MeasurementPanel';
 import { DatasetInfoPanel } from './DatasetInfoPanel';
@@ -129,10 +131,16 @@ export function RightPanel({ topOffset, bottomOffset, mapId, projectId }: RightP
       <div style={{ flex: 1, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
         {rightPanelMode === 'new-annotation' && <NewAnnotationPanel mapId={mapId} projectId={projectId} />}
         {rightPanelMode === 'measurement' && <MeasurementPanel />}
-        {rightPanelMode === 'feature' && selectedFeature && (
+        {rightPanelMode === 'feature' && selectedFeature && selectedFeature.layerType === 'reference' && (
+          <ReferenceFeaturePanel feature={selectedFeature} />
+        )}
+        {rightPanelMode === 'feature' && selectedFeature && selectedFeature.layerType !== 'reference' && (
           <FeaturePropertiesPanel feature={selectedFeature} mapId={mapId} />
         )}
-        {rightPanelMode === 'style' && selectedLayerId && (
+        {rightPanelMode === 'style' && selectedLayerId && layers[selectedLayerId]?.type === 'reference' && (
+          <ReferenceLayerPanel layerId={selectedLayerId} />
+        )}
+        {rightPanelMode === 'style' && selectedLayerId && layers[selectedLayerId]?.type !== 'reference' && (
           <LayerStylePanel
             layerId={selectedLayerId}
             layerType={layers[selectedLayerId]?.type ?? 'annotation'}

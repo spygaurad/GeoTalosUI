@@ -6,7 +6,7 @@ import {
   Eye, EyeOff, ChevronDown, ChevronRight,
   GripVertical, X, Loader, AlertTriangle, Pencil,
   ZoomIn, Trash2, FileImage, Download,
-  BoxSelect, CheckCircle2,
+  BoxSelect, CheckCircle2, Globe,
 } from 'lucide-react';
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
@@ -324,6 +324,7 @@ function LayerCardImpl({
   const isLoading = layer.loading;
 
   const isAoi = type === 'aoi';
+  const isReference = type === 'reference';
 
   // For AOIs, the expand arrow is "controlled" by the parent and toggles the
   // nested child layers in the list rather than showing local bbox details.
@@ -394,6 +395,10 @@ function LayerCardImpl({
             flexShrink: 0,
             opacity: layer.visible ? 0.9 : 0.35,
           }} />
+        ) : isReference ? (
+          <span title="Public reference layer" style={{ display: 'inline-flex', flexShrink: 0 }}>
+            <Globe size={12} style={{ color, opacity: layer.visible ? 0.9 : 0.35 }} />
+          </span>
         ) : (
           <div
             style={{

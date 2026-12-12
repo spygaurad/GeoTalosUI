@@ -1,9 +1,11 @@
 'use client';
 
-import { useCallback, useEffect } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ExternalLink, FileImage, ChevronRight, Download, Layers } from 'lucide-react';
 import { datasetsApi } from '@/lib/api/datasets';
+import { annotationSchemasApi } from '@/lib/api/annotation-schemas';
+import { buildSegmentationColormap, applyColormapToTileUrl } from '@/features/maps/utils/segmentationColormap';
 import { qk } from '@/lib/query-keys';
 import { useMapLayersStore } from '@/stores/mapLayersStore';
 import { MC } from '../../mapColors';
@@ -44,6 +46,7 @@ export function DatasetInfoPanel({ datasetId }: DatasetInfoPanelProps) {
   const setLayerBandSelection = useMapLayersStore((s) => s.setLayerBandSelection);
   const setLayerTileConfig = useMapLayersStore((s) => s.setLayerTileConfig);
   const setLayerRenderingConfig = useMapLayersStore((s) => s.setLayerRenderingConfig);
+  const setLayerOpacity = useMapLayersStore((s) => s.setLayerOpacity);
 
   const { data: dataset, isLoading } = useQuery({
     queryKey: qk.datasets.detail(datasetId),
@@ -130,6 +133,78 @@ export function DatasetInfoPanel({ datasetId }: DatasetInfoPanelProps) {
       setLayerTileConfig(lid, { tileUrl: qs ? `${basePath}?${qs}` : basePath });
     }
   }, [getMatchingLayerIds, setLayerTileConfig]);
+
+  // ── Opacity + class legend (segmentation masks bound to a schema) ──────────
+  const layerOpacity = layer?.opacity ?? 1;
+  const handleOpacity = useCallback((value: number) => {
+    // Apply to every layer of this dataset (collection layer, AOI copies, items).
+    for (const lid of getMatchingLayerIds()) setLayerOpacity(lid, value);
+  }, [getMatchingLayerIds, setLayerOpacity]);
+
+  const classMap = (dataset?.metadata?.rendering_config ?? layer?.renderingConfig)?.class_map;
+  const { data: classesData } = useQuery({
+    queryKey: qk.annotationSchemas.classes(classMap?.schema_id ?? ''),
+    queryFn: () => annotationSchemasApi.getClasses(classMap!.schema_id),
+    enabled: !!classMap?.schema_id,
+    staleTime: 5 * 60 * 1000,
+  });
+  const schemaClasses = classesData?.items;
+  const [hiddenValues, setHiddenValues] = useState<Set<string>>(
+    () => new Set(classMap?.hidden_values ?? []),
+  );
+  // The mapping can arrive after first render; adopt its default-hidden values then.
+  const hiddenDefaultsKey = (classMap?.hidden_values ?? []).join(',');
+  useEffect(() => {
+    setHiddenValues(new Set(hiddenDefaultsKey ? hiddenDefaultsKey.split(',') : []));
+  }, [hiddenDefaultsKey]);
+
+  const queryClient = useQueryClient();
+  // Colors the user has picked but that may not have round-tripped through the API yet.
+  const [colorDraft, setColorDraft] = useState<Record<string, string>>({});
+  const saveTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+
+  /** Re-render every layer of this dataset with the current class colors + visibility. */
+  const applyClassColormap = useCallback((hidden: Set<string>, drafts: Record<string, string>) => {
+    if (!classMap || !schemaClasses) return;
+    const visible = Object.fromEntries(
+      Object.entries(classMap.value_class_map ?? {}).filter(([v]) => !hidden.has(v)),
+    );
+    const classes = schemaClasses.map((c) =>
+      drafts[c.id] && c.style
+        ? { ...c, style: { ...c.style, definition: { ...c.style.definition, fillColor: drafts[c.id] } } }
+        : c,
+    );
+    // Everything hidden: keep a valid colormap so TiTiler renders fully transparent.
+    const cmap = buildSegmentationColormap({ ...classMap, value_class_map: visible, hidden_values: [] }, classes)
+      ?? JSON.stringify({ '0': [0, 0, 0, 0] });
+    const allLayers = useMapLayersStore.getState().layers;
+    for (const lid of getMatchingLayerIds()) {
+      const tileUrl = allLayers[lid]?.tileUrl;
+      if (tileUrl) setLayerTileConfig(lid, { tileUrl: applyColormapToTileUrl(tileUrl, cmap) });
+    }
+  }, [classMap, schemaClasses, getMatchingLayerIds, setLayerTileConfig]);
+
+  const handleToggleClass = useCallback((value: string) => {
+    const next = new Set(hiddenValues);
+    if (next.has(value)) next.delete(value); else next.add(value);
+    setHiddenValues(next);
+    applyClassColormap(next, colorDraft);
+  }, [hiddenValues, colorDraft, applyClassColormap]);
+
+  /** Pick a new class color: preview immediately, persist to the schema after a short pause. */
+  const handleClassColor = useCallback((classId: string, hex: string) => {
+    const drafts = { ...colorDraft, [classId]: hex };
+    setColorDraft(drafts);
+    applyClassColormap(hiddenValues, drafts);
+    if (!classMap) return;
+    clearTimeout(saveTimers.current[classId]);
+    saveTimers.current[classId] = setTimeout(() => {
+      annotationSchemasApi
+        .updateClassStyle(classMap.schema_id, classId, { definition: { fillColor: hex, strokeColor: hex } })
+        .then(() => queryClient.invalidateQueries({ queryKey: qk.annotationSchemas.classes(classMap.schema_id) }))
+        .catch(() => { /* keep the preview; the next change retries the save */ });
+    }, 500);
+  }, [colorDraft, hiddenValues, classMap, applyClassColormap, queryClient]);
 
   if (isLoading) {
     return (
@@ -224,6 +299,77 @@ export function DatasetInfoPanel({ datasetId }: DatasetInfoPanelProps) {
           </div>
           <ChevronRight size={14} style={{ color: MC.textMuted, flexShrink: 0 }} />
         </button>
+      )}
+
+      {/* Appearance — opacity applies to the dataset layer and everything derived from it */}
+      {layer && (
+        <div style={{ padding: '10px 14px', borderBottom: `1px solid ${MC.border}` }}>
+          <div style={{
+            display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+            fontSize: 10, fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase',
+            color: MC.sectionLabel, marginBottom: 6,
+          }}>
+            <span>Opacity</span>
+            <span style={{ fontWeight: 500, fontVariantNumeric: 'tabular-nums' }}>
+              {Math.round(layerOpacity * 100)}%
+            </span>
+          </div>
+          <input
+            type="range" min={0} max={100}
+            value={Math.round(layerOpacity * 100)}
+            aria-label="Dataset layer opacity"
+            onChange={(e) => handleOpacity(Number(e.target.value) / 100)}
+            style={{ width: '100%', accentColor: MC.accent, cursor: 'pointer' }}
+          />
+        </div>
+      )}
+
+      {/* Class legend — pixel values → schema classes, with show/hide per class */}
+      {classMap && schemaClasses && Object.keys(classMap.value_class_map ?? {}).length > 0 && (
+        <div style={{ padding: '10px 14px', borderBottom: `1px solid ${MC.border}` }}>
+          <div style={{
+            display: 'flex', alignItems: 'center', gap: 6,
+            fontSize: 10, fontWeight: 700, letterSpacing: '0.08em',
+            textTransform: 'uppercase', color: MC.sectionLabel, marginBottom: 6,
+          }}>
+            <Layers size={11} style={{ color: MC.accent }} />
+            Classes
+          </div>
+          {Object.entries(classMap.value_class_map)
+            .sort(([a], [b]) => Number(a) - Number(b))
+            .map(([value, classId]) => {
+              const cls = schemaClasses.find((c) => c.id === classId);
+              const color = cls?.style?.definition?.fillColor ?? '#ffffff';
+              const hidden = hiddenValues.has(value);
+              return (
+                <div
+                  key={value}
+                  style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '3px 0', fontSize: 11, color: hidden ? MC.textMuted : MC.text }}
+                >
+                  <input
+                    type="checkbox" checked={!hidden}
+                    aria-label={`Show ${cls?.name ?? `value ${value}`}`}
+                    onChange={() => handleToggleClass(value)}
+                    style={{ accentColor: MC.accent, margin: 0, cursor: 'pointer' }}
+                  />
+                  <ClassColorPicker
+                    value={colorDraft[classId] ?? color}
+                    dim={hidden}
+                    label={cls?.name ?? `value ${value}`}
+                    onChange={(hex) => handleClassColor(classId, hex)}
+                  />
+                  <span
+                    title={(cls?.properties as { description?: string } | null)?.description ?? undefined}
+                    style={{ flex: 1, cursor: 'pointer' }}
+                    onClick={() => handleToggleClass(value)}
+                  >
+                    {cls?.name ?? `Class ${value}`}
+                  </span>
+                  <span style={{ fontSize: 10, color: MC.textMuted, fontVariantNumeric: 'tabular-nums' }}>{value}</span>
+                </div>
+              );
+            })}
+        </div>
       )}
 
       {/* Band Selection — shown when dataset has multi-band rendering config */}
@@ -388,4 +534,66 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+
+// ── Class color picker: preset palette + custom color ─────────────────────────
+
+const CLASS_COLOR_PRESETS = [
+  '#1F77B4', '#0B3C8C', '#2EC4B6', '#4FA3E0', '#00BCD4', '#7FDBFF',
+  '#2CA02C', '#8BC34A', '#E8D44D', '#FF9800', '#E65100', '#D62728',
+  '#9C27B0', '#E91E63', '#795548', '#9E9E9E', '#E0D8B0', '#FFFFFF',
+];
+
+function ClassColorPicker({ value, dim, label, onChange }: {
+  value: string;
+  dim: boolean;
+  label: string;
+  onChange: (hex: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const hex = value.slice(0, 7);
+  return (
+    <div style={{ position: 'relative', flexShrink: 0 }}>
+      <button
+        type="button"
+        aria-label={`Color for ${label}`}
+        title="Change this class color (saved to the annotation schema)"
+        onClick={() => setOpen((o) => !o)}
+        style={{
+          width: 22, height: 18, padding: 0, cursor: 'pointer', borderRadius: 3,
+          background: hex, border: `1px solid ${open ? MC.accent : MC.border}`, opacity: dim ? 0.35 : 1,
+        }}
+      />
+      {open && (
+        <div
+          style={{
+            position: 'absolute', top: 24, left: 0, zIndex: 20, width: 168, padding: 8,
+            background: MC.panelBg ?? '#fff', border: `1px solid ${MC.border}`, borderRadius: 6,
+            boxShadow: '0 4px 14px rgba(0,0,0,0.25)', display: 'flex', flexWrap: 'wrap', gap: 5,
+          }}
+        >
+          {CLASS_COLOR_PRESETS.map((c) => (
+            <button
+              key={c}
+              type="button"
+              aria-label={c}
+              onClick={() => { onChange(c); setOpen(false); }}
+              style={{
+                width: 20, height: 20, padding: 0, cursor: 'pointer', borderRadius: 3, background: c,
+                border: `2px solid ${c.toLowerCase() === hex.toLowerCase() ? MC.accent : MC.border}`,
+              }}
+            />
+          ))}
+          <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 10, color: MC.textMuted, width: '100%', marginTop: 2 }}>
+            Custom
+            <input
+              type="color" value={hex} onChange={(e) => onChange(e.target.value)}
+              style={{ width: 28, height: 20, padding: 0, border: 'none', background: 'transparent', cursor: 'pointer' }}
+            />
+          </label>
+        </div>
+      )}
+    </div>
+  );
 }

@@ -1,43 +1,32 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import type L from 'leaflet';
 import { qk } from '@/lib/query-keys';
 import {
   referenceLayersApi,
   type ReferenceLayer,
   type ReferenceLayerAttribute,
-  type ReferenceLayerFilter,
   type ReferenceLayerSource,
   type ReferenceLayerStyle,
 } from '@/lib/api/reference-layers';
-import { getMapManager } from '../../MapManager';
+import { useMapLayersStore } from '@/stores/mapLayersStore';
 import { MC } from '../../mapColors';
 import { referenceLayerColour, referenceLayerLegend } from '../../referenceLayerStyles';
+import { projectHeatmap, projectLayerStyle, referenceLayerKey } from '../../utils/referenceLayer';
 import { useIsCompact } from '@/hooks/use-mobile';
 
 /**
- * Global, read-only reference layers from the public catalog (shared by every
- * organization). Toggling adds or removes a VectorGrid directly on the map;
- * the credit line goes to Leaflet's attribution control.
- * Styles and filters are the project's (project_layers): a change saves to the
- * project and adds the layer to it; the catalog's default style is the fallback.
- * Layers are tracked outside the component so a panel remount (e.g. crossing
- * the compact breakpoint) keeps them; leaving the editor destroys the map and
- * the layers with it, and isOn() then reads false.
- * ponytail: on/off state is per session, not saved with the map. Persist it in
- * map_layers if users need reference layers restored on reload.
+ * Catalog of the public reference layers (global, read-only, shared by every organization).
+ * Ticking one adds it to the map as a normal layer: it gets a card in the draw-order list
+ * above (visibility, opacity, order, zoom-to, remove), its style and attribute panels, and
+ * is saved with the map. Unticking removes it from this map only.
+ *
+ * "Style" here is the project's (project_layers): colour, opacity and heatmap, saved for
+ * every map of the project and applied to the layer on this map. Styles resolve as the
+ * map's own style, then the project's, then the catalog's default.
  */
-const layersByName = new Map<string, L.Layer>();
-
-export function isReferenceLayerOn(name: string): boolean {
-  const layer = layersByName.get(name);
-  const map = getMapManager().getMap();
-  return !!(layer && map?.hasLayer(layer));
-}
-
 export function ReferenceLayersSection({ projectId }: { projectId: string }) {
   const { data } = useQuery({
     queryKey: qk.referenceLayers.list(),
@@ -51,86 +40,31 @@ export function ReferenceLayersSection({ projectId }: { projectId: string }) {
     staleTime: Infinity,
     enabled: !!projectId,
   });
+  const mapLayers = useMapLayersStore((s) => s.layers);
+  const addReferenceLayer = useMapLayersStore((s) => s.addReferenceLayer);
+  const removeLayer = useMapLayersStore((s) => s.removeLayer);
+  const setLayerStyle = useMapLayersStore((s) => s.setLayerStyle);
   const queryClient = useQueryClient();
   const linked = new Set((links ?? []).map((l) => l.name));
   const styles: Record<string, ReferenceLayerStyle> = Object.fromEntries(
     (links ?? []).map((l) => [l.name, l.style_override]),
   );
-  const filters: Record<string, ReferenceLayerFilter | null> = Object.fromEntries(
-    (links ?? []).map((l) => [l.name, l.filter]),
-  );
+  const filters = Object.fromEntries((links ?? []).map((l) => [l.name, l.filter]));
   const [settingsFor, setSettingsFor] = useState<string | null>(null);
   const saveTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   const isCompact = useIsCompact();
-  // Re-render after a toggle or map zoom; the map itself holds the truth.
-  const [toggleVersion, setToggleVersion] = useState(0);
-  const [, setZoomTick] = useState(0);
 
-  useEffect(() => {
-    const map = getMapManager().getMap();
-    if (!map) return;
-    const onZoomEnd = () => setZoomTick((t) => t + 1);
-    map.on('zoomend', onZoomEnd);
-    return () => {
-      map.off('zoomend', onZoomEnd);
-    };
-  }, [toggleVersion, data]);
-
-  /** Build the Leaflet layer for a reference layer in the user's style: boxes or heatmap. */
-  const makeLayer = (ref: ReferenceLayer, style: ReferenceLayerStyle | undefined) => {
-    const base = {
-      layerName: ref.name,
-      attribution: ref.attribution,
-      minZoom: ref.minzoom,
-      maxNativeZoom: ref.maxzoom,
-    };
-    const density = referenceLayersApi.densityTileUrlTemplate(ref);
-    if (style?.mode === 'heatmap' && density) {
-      // undefined: the user never picked, so use the layer's default; null: count features.
-      const weight = style.heatmap?.weight === undefined ? ref.default_weight : style.heatmap.weight;
-      return getMapManager().createReferenceHeatmap({
-        ...base,
-        // The point tiles start at zoom 0, so the heatmap shows zoomed out even where the
-        // boxes start later.
-        minZoom: 0,
-        layerName: `${ref.name}_density`,
-        tileUrl: density,
-        colour: referenceLayerColour(ref.style, style),
-        opacity: style.opacity ?? 0.9,
-        radius: style.heatmap?.radius ?? 18,
-        weighted: !!weight,
-        weightRef: ref.attributes.find((a) => a.name === weight)?.max ?? undefined,
-        countRef: ref.count_max ?? undefined,
-        // Only the colour carries over: the opacity slider in heatmap mode is the heatmap's.
-        boxes: {
-          tileUrl: referenceLayersApi.tileUrlTemplate(ref),
-          layerName: ref.name,
-          defaults: ref.style,
-          style: { colour: style.colour },
-          filter: filters[ref.name],
-        },
-      });
-    }
-    return getMapManager().createReferenceLayer({
-      ...base,
-      tileUrl: referenceLayersApi.tileUrlTemplate(ref),
-      defaults: ref.style,
-      style,
-      filter: filters[ref.name],
-    });
-  };
-
-  /** Swap a visible layer for one in the new style, keeping its place on the map. */
+  /** Apply the project's style to the layer if it is on this map (the map then saves it). */
   const redraw = (ref: ReferenceLayer, style: ReferenceLayerStyle | undefined) => {
-    const map = getMapManager().getMap();
-    const existing = layersByName.get(ref.name);
-    if (!map || !existing || !map.hasLayer(existing)) return;
-    existing.remove();
-    const layer = makeLayer(ref, style);
-    if (!layer) return;
-    layer.addTo(map);
-    layersByName.set(ref.name, layer);
-    setToggleVersion((v) => v + 1);
+    const id = referenceLayerKey(ref.id);
+    if (!useMapLayersStore.getState().layers[id]) return;
+    const base = {
+      color: ref.style?.colour ?? '#0e7490',
+      fillColor: ref.style?.colour ?? '#0e7490',
+      fillOpacity: ref.style?.fill ? (ref.style.fill_opacity ?? 0.2) : 0,
+    };
+    setLayerStyle(id, { ...base, ...projectLayerStyle(ref, style) });
+    useMapLayersStore.getState().setReferenceMeta(id, { heatmap: projectHeatmap(ref, style) });
   };
 
   /** Show the project's style in the cache at once (the save follows). */
@@ -185,26 +119,19 @@ export function ReferenceLayersSection({ projectId }: { projectId: string }) {
     });
   };
 
-  const toggle = (ref: ReferenceLayer) => {
-    const map = getMapManager().getMap();
-    if (!map) return;
-    const existing = layersByName.get(ref.name);
-    layersByName.delete(ref.name);
-    if (existing && map.hasLayer(existing)) {
-      existing.remove();
-      setToggleVersion((v) => v + 1);
+  const toggle = (ref: ReferenceLayer, onMap: boolean) => {
+    if (onMap) {
+      removeLayer(referenceLayerKey(ref.id));
       return;
     }
-    const layer = makeLayer(ref, styles[ref.name]);
-    if (!layer) return;
-    layer.addTo(map);
-    layersByName.set(ref.name, layer);
-    setToggleVersion((v) => v + 1);
+    const style = styles[ref.name];
+    addReferenceLayer(ref, {
+      style: projectLayerStyle(ref, style),
+      meta: { filter: filters[ref.name] ?? null, heatmap: projectHeatmap(ref, style) },
+    });
   };
 
   if (!data?.items.length) return null;
-
-  const mapZoom = getMapManager().getMap()?.getZoom();
 
   return (
     // In the compact bottom sheet, Leaflet's scale bar (z 1000) sits over the
@@ -217,16 +144,14 @@ export function ReferenceLayersSection({ projectId }: { projectId: string }) {
       <div key={group.title}>
       <div style={SECTION_LABEL}>{group.title}</div>
       {group.items.map((ref) => {
-        const on = isReferenceLayerOn(ref.name);
+        const on = !!mapLayers[referenceLayerKey(ref.id)];
         const style = styles[ref.name];
-        const heatmapOn = style?.mode === 'heatmap' && !!ref.density_tile_url;
-        const belowMinZoom = on && !heatmapOn && mapZoom !== undefined && mapZoom < ref.minzoom;
         const colour = referenceLayerColour(ref.style, style);
         const legend = referenceLayerLegend(ref.style);
         const customised = !!style && Object.keys(style).length > 0;
         const open = settingsFor === ref.name;
         return (
-          <div key={ref.name}>
+          <div key={ref.id}>
           <label
             title={ref.description ?? undefined}
             style={{
@@ -242,7 +167,7 @@ export function ReferenceLayersSection({ projectId }: { projectId: string }) {
             <input
               type="checkbox"
               checked={on}
-              onChange={() => toggle(ref)}
+              onChange={() => toggle(ref, on)}
             />
             <span
               aria-hidden
@@ -256,13 +181,9 @@ export function ReferenceLayersSection({ projectId }: { projectId: string }) {
                   : colour,
               }}
             />
-            <span style={{ flex: 1, minWidth: 0 }}>
-              {ref.title}
-              {belowMinZoom && (
-                <span style={{ marginLeft: 6, fontSize: 10, color: MC.textMuted, whiteSpace: 'nowrap' }}>
-                  zoom in to see
-                </span>
-              )}
+            <span style={{ flex: 1, minWidth: 0 }}>{ref.title}</span>
+            <span style={{ fontSize: 9, color: MC.textMuted, textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+              {ref.format === 'mvt' ? (ref.geometry_type ?? 'vector') : 'raster'}
             </span>
             <button
               type="button"

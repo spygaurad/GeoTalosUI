@@ -40,11 +40,12 @@ export interface MapApiLayer {
   id: string;
   name: string;
   layer_type: string;
-  source_type: 'dataset' | 'stac_item' | 'tile_service' | 'annotation_set';
+  source_type: 'dataset' | 'stac_item' | 'tile_service' | 'annotation_set' | 'reference_layer';
   dataset_id: string | null;
   stac_item_id: string | null;
   tile_service_url: string | null;
   annotation_set_id: string | null;
+  reference_layer_id?: string | null;
   source_config: Record<string, unknown> | null;
   z_index: number;
   visible: boolean;
@@ -125,6 +126,8 @@ export interface DatasetClassMap {
   nodata_value: number | null;
   /** pixel value (string key) → annotation class UUID */
   value_class_map: Record<string, string>;
+  /** Pixel values mapped to a class but not drawn until the user turns them on. */
+  hidden_values?: string[];
 }
 
 export interface RenderingConfig {

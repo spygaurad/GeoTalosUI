@@ -1,11 +1,13 @@
 'use client';
 
-import { useCallback, useEffect, useMemo } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Calendar, FileImage, Layers, Info, Database, Play } from 'lucide-react';
 import { useMapLayersStore } from '@/stores/mapLayersStore';
 import { datasetsApi } from '@/lib/api/datasets';
 import { stacApi } from '@/lib/api/stac';
+import { annotationSchemasApi } from '@/lib/api/annotation-schemas';
+import { buildSegmentationColormap, applyColormapToTileUrl } from '@/features/maps/utils/segmentationColormap';
 import { qk } from '@/lib/query-keys';
 import type { LayerType, BandSelection } from '@/features/maps/types';
 import { MC } from '../../mapColors';
@@ -33,6 +35,10 @@ export function LayerStylePanel({ layerId, layerType }: LayerStylePanelProps) {
 
   // Only stac_item layers are raster (datasets are collection containers, not data)
   const isRasterLayer = layer?.sourceType === 'stac_item';
+  // Dataset-level tile layers (collection mosaics) are rasters too: they get the raster
+  // controls (opacity, class legend) instead of the vector stroke/fill style.
+  const isDatasetTileLayer = layer?.type === 'dataset' && !!layer.tileUrl;
+  const showRasterControls = isRasterLayer || isDatasetTileLayer;
   const parentDatasetId = layer?.parentDatasetId;
   const stacItemId = layer?.stacItemId;
   
@@ -63,6 +69,25 @@ export function LayerStylePanel({ layerId, layerType }: LayerStylePanelProps) {
     enabled: !!parentDatasetId && !!stacItemId,
     staleTime: 5 * 60 * 1000,
   });
+
+  // ── Segmentation class legend (value→class mapping bound to a schema) ──────
+  const classMap = layer?.renderingConfig?.class_map;
+  const { data: classesData } = useQuery({
+    queryKey: qk.annotationSchemas.classes(classMap?.schema_id ?? ''),
+    queryFn: () => annotationSchemasApi.getClasses(classMap!.schema_id),
+    enabled: !!classMap?.schema_id,
+    staleTime: 5 * 60 * 1000,
+  });
+  const schemaClasses = classesData?.items;
+  // Pixel values the user has switched off (rendered transparent).
+  const [hiddenValues, setHiddenValues] = useState<Set<string>>(
+    () => new Set(classMap?.hidden_values ?? []),
+  );
+  // The mapping can arrive after first render; adopt its default-hidden values then.
+  const hiddenDefaultsKey = (classMap?.hidden_values ?? []).join(',');
+  useEffect(() => {
+    setHiddenValues(new Set(hiddenDefaultsKey ? hiddenDefaultsKey.split(',') : []));
+  }, [hiddenDefaultsKey]);
 
   const item = items?.items?.find((i) => i.stac_item_id === stacItemId);
   const stacCollectionId = layer?.stacCollectionId ?? parentDataset?.stac_collection_id ?? null;
@@ -164,6 +189,27 @@ export function LayerStylePanel({ layerId, layerType }: LayerStylePanelProps) {
     }
   }, [layerId, isAoiChildLayer, datasetIdForTiles, stacItemId, setLayerBandSelection, setLayerTileConfig, bumpAoiRenderVersion]);
 
+  /** Class colormap for the current mapping, minus hidden values (null if no mapping). */
+  const buildClassColormap = useCallback((hidden: Set<string>): string | null => {
+    if (!classMap || !schemaClasses) return null;
+    const visible = Object.fromEntries(
+      Object.entries(classMap.value_class_map ?? {}).filter(([v]) => !hidden.has(v)),
+    );
+    const cmap = buildSegmentationColormap({ ...classMap, value_class_map: visible, hidden_values: [] }, schemaClasses);
+    // Everything hidden: keep a valid colormap so TiTiler renders fully transparent.
+    return cmap ?? JSON.stringify({ '0': [0, 0, 0, 0] });
+  }, [classMap, schemaClasses]);
+
+  const handleToggleClass = useCallback((value: string) => {
+    const next = new Set(hiddenValues);
+    if (next.has(value)) next.delete(value); else next.add(value);
+    setHiddenValues(next);
+    const cmap = buildClassColormap(next);
+    const tileUrl = useMapLayersStore.getState().layers[layerId]?.tileUrl;
+    if (!cmap || !tileUrl) return;
+    setLayerTileConfig(layerId, { tileUrl: applyColormapToTileUrl(tileUrl, cmap) });
+  }, [hiddenValues, buildClassColormap, layerId, setLayerTileConfig]);
+
   const handlePresetChange = useCallback(async (presetId: string) => {
     const state = useMapLayersStore.getState();
     const targetLayer = state.layers[layerId];
@@ -195,13 +241,18 @@ export function LayerStylePanel({ layerId, layerType }: LayerStylePanelProps) {
         if (preset.params.colormap_name) params.set('colormap_name', preset.params.colormap_name);
         if (preset.params.colormap) params.set('colormap', preset.params.colormap);
         const qs = params.toString();
-        const tileUrl = qs ? `${tc.tile_url_template}?${qs}` : tc.tile_url_template;
+        let tileUrl = qs ? `${tc.tile_url_template}?${qs}` : tc.tile_url_template;
+        // Class-colors preset: use the schema's class colors, not the auto palette.
+        if (presetId === 'classes') {
+          const cmap = buildClassColormap(hiddenValues);
+          if (cmap) tileUrl = applyColormapToTileUrl(tileUrl, cmap);
+        }
         setLayerTileConfig(layerId, { tileUrl });
       }
     } catch (err) {
       console.error('Failed to apply preset:', err);
     }
-  }, [layerId, isAoiChildLayer, datasetIdForTiles, stacItemId, setLayerBandSelection, setLayerTileConfig, bumpAoiRenderVersion]);
+  }, [layerId, isAoiChildLayer, datasetIdForTiles, stacItemId, setLayerBandSelection, setLayerTileConfig, bumpAoiRenderVersion, buildClassColormap, hiddenValues]);
 
   // Handle starting temporal analysis for AOI child layer
   const handleStartTemporalAnalysis = useCallback(() => {
@@ -262,10 +313,10 @@ export function LayerStylePanel({ layerId, layerType }: LayerStylePanelProps) {
       {/* Header */}
       <div style={{ padding: '10px 12px', borderBottom: `1px solid ${MC.border}`, flexShrink: 0, background: MC.inputBg }}>
         <div style={{ fontSize: 11, color: MC.sectionLabel, textTransform: 'uppercase', letterSpacing: '0.06em' }}>
-          {isRasterLayer ? 'Raster Layer' : 'Layer Style'}
+          {showRasterControls ? 'Raster Layer' : 'Layer Style'}
         </div>
         <div style={{ fontSize: 13, fontWeight: 600, color: MC.text, marginTop: 2 }}>
-          {(!looksLikeId(layer.name) && layer.name) || item?.filename || parentDataset?.name || (isRasterLayer ? 'Raster layer' : 'Layer')}
+          {(!looksLikeId(layer.name) && layer.name) || item?.filename || parentDataset?.name || (showRasterControls ? 'Raster layer' : 'Layer')}
         </div>
         {parentDataset && (
           <div style={{ fontSize: 10, color: MC.textMuted, marginTop: 2 }}>
@@ -349,7 +400,7 @@ export function LayerStylePanel({ layerId, layerType }: LayerStylePanelProps) {
         )}
 
         {/* ── Raster Layer ── */}
-        {isRasterLayer && (
+        {showRasterControls && (
           <>
             {/* Item attributes */}
             {stacItemId && item && (
@@ -440,6 +491,48 @@ export function LayerStylePanel({ layerId, layerType }: LayerStylePanelProps) {
               </div>
             )}
 
+            {/* Class legend (segmentation masks bound to an annotation schema) */}
+            {classMap && schemaClasses && Object.keys(classMap.value_class_map ?? {}).length > 0 && (
+              <div style={{ marginBottom: 12 }}>
+                <SectionHeader label="Classes" icon={<Layers size={11} />} />
+                {Object.entries(classMap.value_class_map)
+                  .sort(([a], [b]) => Number(a) - Number(b))
+                  .map(([value, classId]) => {
+                    const cls = schemaClasses.find((c) => c.id === classId);
+                    const color = cls?.style?.definition?.fillColor ?? '#ffffff';
+                    const hidden = hiddenValues.has(value);
+                    return (
+                      <label
+                        key={value}
+                        title={(cls?.properties as { description?: string } | null)?.description ?? undefined}
+                        style={{
+                          display: 'flex', alignItems: 'center', gap: 8, padding: '3px 0',
+                          fontSize: 11, color: hidden ? MC.textMuted : MC.text,
+                          cursor: isAoiChildLayer ? 'default' : 'pointer',
+                        }}
+                      >
+                        {!isAoiChildLayer && (
+                          <input
+                            type="checkbox" checked={!hidden}
+                            aria-label={`Show ${cls?.name ?? `value ${value}`}`}
+                            onChange={() => handleToggleClass(value)}
+                            style={{ accentColor: MC.accent, margin: 0 }}
+                          />
+                        )}
+                        <span style={{
+                          width: 14, height: 14, borderRadius: 3, flexShrink: 0,
+                          background: color, border: `1px solid ${MC.border}`, opacity: hidden ? 0.35 : 1,
+                        }} />
+                        <span style={{ flex: 1 }}>{cls?.name ?? `Class ${value}`}</span>
+                        <span style={{ fontSize: 10, color: MC.textMuted, fontVariantNumeric: 'tabular-nums' }}>
+                          {value}
+                        </span>
+                      </label>
+                    );
+                  })}
+              </div>
+            )}
+
             {/* Opacity */}
             <div style={{ marginBottom: 12 }}>
               <div style={{
@@ -464,7 +557,7 @@ export function LayerStylePanel({ layerId, layerType }: LayerStylePanelProps) {
         )}
 
         {/* ── Vector Layer: Full Style Controls ── */}
-        {!isRasterLayer && (
+        {!showRasterControls && (
           <>
             <div style={{ marginBottom: 16 }}>
               <div style={{ fontSize: 11, color: MC.sectionLabel, marginBottom: 6, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
@@ -541,7 +634,7 @@ export function LayerStylePanel({ layerId, layerType }: LayerStylePanelProps) {
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
-function SectionHeader({ label, icon }: { label: string; icon?: React.ReactNode }) {
+export function SectionHeader({ label, icon }: { label: string; icon?: React.ReactNode }) {
   return (
     <div style={{
       fontSize: 10, fontWeight: 700, letterSpacing: '0.08em',
@@ -554,7 +647,7 @@ function SectionHeader({ label, icon }: { label: string; icon?: React.ReactNode 
   );
 }
 
-function MetaRow({ label, value, icon }: { label: string; value: React.ReactNode; icon?: React.ReactNode }) {
+export function MetaRow({ label, value, icon }: { label: string; value: React.ReactNode; icon?: React.ReactNode }) {
   return (
     <div style={{
       display: 'flex', justifyContent: 'space-between', alignItems: 'center',
@@ -571,7 +664,7 @@ function MetaRow({ label, value, icon }: { label: string; value: React.ReactNode
   );
 }
 
-function StyleRow({ label, children }: { label: string; children: React.ReactNode }) {
+export function StyleRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <div style={{ marginBottom: 14 }}>
       <div style={{ fontSize: 11, color: MC.sectionLabel, marginBottom: 6, textTransform: 'uppercase', letterSpacing: '0.04em' }}>

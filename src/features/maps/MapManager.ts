@@ -8,7 +8,7 @@
  * - MapManager never triggers React re-renders — it only mutates Leaflet.
  */
 
-import { referenceLayerStyle } from './referenceLayerStyles';
+import { HIDDEN, passesFilter, referenceLayerStyle, ruleHits } from './referenceLayerStyles';
 import type { ReferenceLayerDefaultStyle, ReferenceLayerFilter } from '@/lib/api/reference-layers';
 import { createHeatmapLayer, HEATMAP_MAX_ZOOM } from './heatmapTileLayer';
 import type L from 'leaflet';
@@ -240,6 +240,7 @@ export class MapManager {
     | null = null;
   /** AOI clip-path update functions — keyed by layer ID, cleaned up on removeLayer */
   private aoiClipListeners = new Map<string, () => void>();
+  private aoiClipZoomStartListeners = new Map<string, () => void>();
   /** Double-buffered tile layers for smooth AOI temporal animations */
   private aoiDoubleBuffers = new Map<string, AoiDoubleBuffer>();
   /** AbortControllers for in-flight authenticated tile fetches, keyed by layer ID */
@@ -288,7 +289,9 @@ export class MapManager {
     this.dataStore.clear();
     this.onMap.clear();
     this.aoiDoubleBuffers.clear();
+    this.removeAoiCompareOverlay();
     this.aoiClipListeners.clear();
+    this.aoiClipZoomStartListeners.clear();
     this.tileAbortControllers.clear();
     this.map = null;
     this.L = null;
@@ -942,10 +945,14 @@ export class MapManager {
     // MVT vector tiles (annotation sets) take a separate path — rendered via
     // leaflet.vectorgrid on the annotations pane with per-class styling.
     if (config.tileFormat === 'mvt') {
-      return this.createMvtLayer(config);
+      return config.sourceType === 'reference_layer'
+        ? this.createReferenceMvtLayer(config)
+        : this.createMvtLayer(config);
     }
 
-    const needsAuth = config.sourceType === 'dataset' || config.sourceType === 'stac_item';
+    const needsAuth = config.sourceType === 'dataset'
+      || config.sourceType === 'stac_item'
+      || config.sourceType === 'reference_layer';
     const leafletBounds = this.getLeafletTileBounds(config);
 
     const tileLayer = needsAuth
@@ -967,9 +974,14 @@ export class MapManager {
     return tileLayer;
   }
 
-  private createAuthTileLayer(url: string, config: LayerConfig, paneName = 'awakeforest-data'): L.TileLayer {
+  private createAuthTileLayer(
+    url: string,
+    config: LayerConfig,
+    paneName = 'awakeforest-data',
+    boundsOverride?: L.LatLngBoundsExpression,
+  ): L.TileLayer {
     const L = this.L!;
-    const leafletBounds = this.getLeafletTileBounds(config);
+    const leafletBounds = boundsOverride ?? this.getLeafletTileBounds(config);
 
     // Register an AbortController set for this layer so in-flight fetches can be
     // cancelled immediately when the layer is removed (prevents ghost tile requests).
@@ -1070,6 +1082,17 @@ export class MapManager {
       }
       canvasProto._guardedRedraw = true;
     }
+    // leaflet.vectorgrid 1.3's canvas renderer calls L.DomEvent.fakeStop, which Leaflet 1.9
+    // removed (it marks the original event as stopped instead). Without this shim every click
+    // on a canvas-rendered feature throws before the click event fires.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const domEvent: any = (L as any).DomEvent;
+    if (domEvent && typeof domEvent.fakeStop !== 'function') {
+      domEvent.fakeStop = (e: { _stopped?: boolean }) => {
+        e._stopped = true;
+        return domEvent;
+      };
+    }
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const vectorGrid: any = (L as any).vectorGrid;
     if (!vectorGrid?.protobuf) {
@@ -1078,6 +1101,23 @@ export class MapManager {
       return null;
     }
     return vectorGrid;
+  }
+
+  /**
+   * VectorGrid draws every tile as SVG unless told otherwise: one DOM node per feature,
+   * and one event listener per node when the layer is interactive. A dense tile (thousands
+   * of features) then takes tens of seconds and freezes the page; `preferCanvas` on the map
+   * does not apply to VectorGrid. Canvas draws the tile as pixels and hit-tests clicks.
+   * Measured on real tiles (8,740 features in one): SVG + interactive >90 s, canvas 0.9 s.
+   */
+  private vectorGridPerfOptions(): Record<string, unknown> {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const canvasTile = (this.L as any)?.canvas?.tile;
+    return {
+      ...(canvasTile ? { rendererFactory: canvasTile } : {}),
+      // Do not fetch and draw tiles for every intermediate level of a zoom animation.
+      updateWhenZooming: false,
+    };
   }
 
   /** Clerk token per tile request on this layer only (no global fetch patch).
@@ -1127,6 +1167,101 @@ export class MapManager {
       vectorTileLayerStyles: { [ref.layerName]: referenceLayerStyle(ref.defaults, ref.style, ref.filter) },
     }) as L.Layer;
     this.withTileAuth(vg);
+    return vg;
+  }
+
+  /**
+   * VectorGrid for a public reference layer, styled from the layer's own style (so the
+   * style panel and opacity slider work like any other layer) and interactive: a click
+   * opens the read-only attribute panel. Draws on the data pane, under annotations.
+   * The style is captured at creation, so a style change rebuilds the layer (useMapSync).
+   */
+  private createReferenceMvtLayer(config: LayerConfig): L.Layer | null {
+    if (!this.L || !config.tileUrl) return null;
+    const L = this.L;
+    const vectorGrid = this.loadVectorGrid();
+    if (!vectorGrid) return null;
+
+    const meta = config.reference;
+    if (meta?.heatmap) {
+      // The project shows this layer as a heatmap: point tiles, boxes once zoomed in.
+      return this.createReferenceHeatmap({
+        ...meta.heatmap,
+        attribution: meta.attribution,
+        minZoom: 0,
+        maxNativeZoom: config.tileMaxZoom ?? 22,
+        boxes: {
+          tileUrl: config.tileUrl,
+          layerName: config.mvtLayerName ?? meta.name,
+          defaults: meta.defaultStyle,
+          style: { colour: meta.heatmap.colour },
+          filter: meta.filter,
+        },
+      });
+    }
+    const s = config.style;
+    const isLine = meta?.geometryType === 'LineString';
+    const defaults = meta?.defaultStyle;
+    // The catalog's colour rules (e.g. strict vs sustainable-use protected areas) apply while
+    // the layer keeps the catalog colour; a chosen colour replaces them. Width rules always apply.
+    const keepsColour = !!defaults && s.color === defaults.colour;
+    const rules = (defaults?.rules ?? [])
+      .filter((r) => r.weight !== undefined || keepsColour)
+      .map((r) => ({ rule: r, pattern: r.not_match ? new RegExp(r.not_match, 'i') : null }));
+    const filter = meta?.filter && Object.keys(meta.filter).length ? meta.filter : null;
+    const featureStyle = (p?: Record<string, unknown>) => {
+      if (filter && !passesFilter(filter, p)) return HIDDEN;
+      let color = s.color;
+      let fillColor = s.fillColor;
+      let weight = s.weight;
+      for (const { rule, pattern } of rules) {
+        if (!ruleHits(rule, pattern, p)) continue;
+        if (rule.colour && keepsColour) { color = rule.colour; fillColor = rule.colour; }
+        if (rule.weight !== undefined) weight = rule.weight;
+      }
+      return {
+        stroke: true,
+        color,
+        weight,
+        opacity: 1,
+        fill: !isLine,
+        fillColor,
+        fillOpacity: s.fillOpacity,
+        radius: s.radius,
+        dashArray: s.dashArray,
+      };
+    };
+    // Every layer id inside the tiles needs a style entry or it is not drawn.
+    const ids = meta?.vectorLayerIds?.length ? meta.vectorLayerIds : [config.mvtLayerName ?? ''];
+    const styles = Object.fromEntries(ids.filter(Boolean).map((id) => [id, featureStyle]));
+
+    const vg = vectorGrid.protobuf(config.tileUrl, {
+      ...this.vectorGridPerfOptions(),
+      pane: 'awakeforest-data',
+      interactive: true,
+      opacity: config.opacity,
+      minZoom: config.tileMinZoom ?? 0,
+      maxNativeZoom: config.tileMaxZoom ?? 22,
+      attribution: meta?.attribution ?? undefined,
+      vectorTileLayerStyles: styles,
+    }) as L.Layer;
+    this.withTileAuth(vg);
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (vg as any).on('click', (e: any) => {
+      L.DomEvent.stopPropagation(e);
+      markFeatureClick();
+      const props = (e.layer?.properties ?? {}) as Record<string, unknown>;
+      useMapLayersStore.getState().openFeaturePanel({
+        layerType: 'reference',
+        featureType: 'reference-mvt',
+        featureId: String(props.id ?? props.objectid ?? props.OBJECTID ?? config.id),
+        properties: { ...props },
+        latlng: [e.latlng.lat, e.latlng.lng],
+        layerRef: e.layer,
+        layerId: config.id,
+      });
+    });
     return vg;
   }
 
@@ -1186,6 +1321,7 @@ export class MapManager {
     const layerName = config.mvtLayerName;
 
     const vg = vectorGrid.protobuf(config.tileUrl, {
+      ...this.vectorGridPerfOptions(),
       pane: 'awakeforest-annotations',
       interactive: true,
       maxNativeZoom: config.tileMaxZoom ?? 22,
@@ -1268,11 +1404,18 @@ export class MapManager {
       (pane as HTMLElement).style.zIndex = '105';
     }
 
+    // The pane's CSS clip-path only HIDES tiles outside the AOI polygon — Leaflet
+    // would still request every tile in the viewport. Restrict requests to the AOI
+    // bbox so nothing outside it is fetched (the clip-path then trims bbox → polygon).
+    const aoiBounds: L.LatLngBoundsExpression | undefined = config.clipBounds
+      ? [[config.clipBounds[1], config.clipBounds[0]], [config.clipBounds[3], config.clipBounds[2]]]
+      : undefined;
+
     // Create FRONT layer (visible, current frame)
-    const frontLayer = this.createAuthTileLayer(config.tileUrl, config, paneName);
+    const frontLayer = this.createAuthTileLayer(config.tileUrl, config, paneName, aoiBounds);
 
     // Create BACK layer (invisible, preloading next frame)
-    const backLayer = this.createAuthTileLayer(config.tileUrl, config, paneName);
+    const backLayer = this.createAuthTileLayer(config.tileUrl, config, paneName, aoiBounds);
     backLayer.setOpacity(0);
 
     // Store double buffer
@@ -1324,10 +1467,41 @@ export class MapManager {
     const applyClip = () => {
       const ring = this.extractExteriorRing(geometry);
       if (ring.length < 3) return;
-      const pts = ring.map(([lng, lat]) => {
+      let poly = ring.map(([lng, lat]) => {
         const p = map.latLngToLayerPoint([lat, lng]);
-        return `${p.x}px ${p.y}px`;
+        return [p.x, p.y] as [number, number];
       });
+
+      // Compare slider: each dataset layer shows only on the side it is assigned to
+      // (left source / right source); datasets not chosen for either side are hidden.
+      const st = useMapLayersStore.getState();
+      const layerCfg = st.layers[layerId];
+      const parentAoiId = layerCfg?.parentAoiId;
+      if (st.aoiCompareEnabled && st.aoiTimelineEnabled && parentAoiId && parentAoiId === st.aoiTimelineAoiId) {
+        const ds = layerCfg?.sourceDatasetId;
+        const onLeft = !!ds && st.aoiCompareLeft === ds;
+        const onRight = !!ds && st.aoiCompareRight === ds;
+        if (!onLeft && !onRight) {
+          pane.style.clipPath = 'polygon(0px 0px, 0px 0px, 0px 0px)';
+          return;
+        }
+        if (onLeft !== onRight) {
+          const divLng = this.aoiCompareLng(geometry);
+          if (divLng != null) {
+            const [, midLat] = this.aoiBboxCenter(geometry);
+            const divX = map.latLngToLayerPoint([midLat, divLng]).x;
+            poly = this.clipPolygonToHalfPlane(poly, divX, onLeft ? 'left' : 'right');
+            if (poly.length < 3) {
+              // Divider is at/over the AOI edge on this layer's side → nothing to show.
+              pane.style.clipPath = 'polygon(0px 0px, 0px 0px, 0px 0px)';
+              return;
+            }
+          }
+        }
+        // Same dataset on both sides: no divider clip, the layer fills the AOI.
+      }
+
+      const pts = poly.map(([x, y]) => `${x}px ${y}px`);
       // Close the path (repeat first point if needed)
       if (pts[0] !== pts[pts.length - 1]) pts.push(pts[0]);
       pane.style.clipPath = `polygon(${pts.join(', ')})`;
@@ -1340,6 +1514,146 @@ export class MapManager {
 
     map.on('viewreset zoomend', applyClip);
     this.aoiClipListeners.set(layerId, applyClip);
+
+    // The clip polygon is in pane pixel coordinates for the CURRENT zoom, but Leaflet
+    // scales the tiles while animating a zoom — so the stale polygon cut them off and the
+    // layer vanished until zoomend. Drop the clip for the animation; zoomend reapplies it
+    // (tile requests stay limited to the AOI bbox, so nothing outside it loads meanwhile).
+    const onZoomStart = () => { pane.style.clipPath = 'none'; };
+    map.on('zoomstart', onZoomStart);
+    this.aoiClipZoomStartListeners.set(layerId, onZoomStart);
+  }
+
+  // ── AOI compare slider ──────────────────────────────────────────────────────
+  // A vertical divider inside the AOI: the timeline raster shows on one side, the
+  // basemap (e.g. Satellite) on the other. The raster side is produced by
+  // intersecting the AOI clip-path with a half-plane at the divider.
+
+  private aoiCompareLine: L.Polyline | null = null;
+  private aoiCompareHandle: L.Marker | null = null;
+  private aoiCompareDragging = false;
+
+  /** [west, south, east, north] of the AOI exterior ring. */
+  private aoiRingBbox(geometry: GeoJSONGeometry): [number, number, number, number] | null {
+    const ring = this.extractExteriorRing(geometry);
+    if (ring.length < 3) return null;
+    let w = Infinity, s = Infinity, e = -Infinity, n = -Infinity;
+    for (const [lng, lat] of ring) {
+      if (lng < w) w = lng;
+      if (lng > e) e = lng;
+      if (lat < s) s = lat;
+      if (lat > n) n = lat;
+    }
+    return [w, s, e, n];
+  }
+
+  private aoiBboxCenter(geometry: GeoJSONGeometry): [number, number] {
+    const b = this.aoiRingBbox(geometry);
+    return b ? [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2] : [0, 0];
+  }
+
+  /** Divider longitude for the current slider position, or null without geometry. */
+  private aoiCompareLng(geometry: GeoJSONGeometry): number | null {
+    const b = this.aoiRingBbox(geometry);
+    if (!b) return null;
+    const pos = useMapLayersStore.getState().aoiComparePos;
+    return b[0] + pos * (b[2] - b[0]);
+  }
+
+  /** Sutherland–Hodgman clip of a pixel-space polygon against one vertical edge. */
+  private clipPolygonToHalfPlane(
+    poly: [number, number][],
+    x: number,
+    keep: 'left' | 'right',
+  ): [number, number][] {
+    const inside = (p: [number, number]) => (keep === 'left' ? p[0] <= x : p[0] >= x);
+    const out: [number, number][] = [];
+    for (let i = 0; i < poly.length; i++) {
+      const a = poly[i];
+      const b = poly[(i + 1) % poly.length];
+      const aIn = inside(a);
+      const bIn = inside(b);
+      if (aIn) out.push(a);
+      if (aIn !== bIn) {
+        const t = (x - a[0]) / (b[0] - a[0]);
+        out.push([x, a[1] + t * (b[1] - a[1])]);
+      }
+    }
+    return out;
+  }
+
+  /** Remove the divider line + handle (compare off / timeline closed). */
+  private removeAoiCompareOverlay(): void {
+    if (this.aoiCompareLine) { this.aoiCompareLine.remove(); this.aoiCompareLine = null; }
+    if (this.aoiCompareHandle) { this.aoiCompareHandle.remove(); this.aoiCompareHandle = null; }
+    this.aoiCompareDragging = false;
+  }
+
+  /**
+   * Reconcile the compare slider with store state: draw/move/remove the divider
+   * overlay, then re-run every AOI clip-path so the raster side follows it.
+   * Safe to call on every relevant store change (cheap, idempotent).
+   */
+  syncAoiCompare(): void {
+    const L = this.L;
+    const map = this.map;
+    if (!L || !map) return;
+
+    const st = useMapLayersStore.getState();
+    const aoiLayer = st.aoiTimelineAoiId ? st.layers[st.aoiTimelineAoiId] : undefined;
+    const geometry = aoiLayer?.aoiGeometry;
+    const bbox = geometry ? this.aoiRingBbox(geometry) : null;
+    const active = st.aoiCompareEnabled && st.aoiTimelineEnabled && !!bbox;
+
+    if (!active || !bbox) {
+      this.removeAoiCompareOverlay();
+    } else {
+      const [west, south, east, north] = bbox;
+      const lng = west + st.aoiComparePos * (east - west);
+      const midLat = (south + north) / 2;
+
+      if (!this.aoiCompareLine) {
+        this.aoiCompareLine = L.polyline([[south, lng], [north, lng]], {
+          color: '#ffffff', weight: 3, opacity: 0.95, interactive: false, pane: 'markerPane',
+        }).addTo(map);
+      } else {
+        this.aoiCompareLine.setLatLngs([[south, lng], [north, lng]]);
+      }
+
+      if (!this.aoiCompareHandle) {
+        const icon = L.divIcon({
+          className: 'af-compare-handle',
+          html:
+            '<div style="width:30px;height:30px;border-radius:50%;background:#fff;' +
+            'box-shadow:0 1px 6px rgba(0,0,0,.5);display:flex;align-items:center;' +
+            'justify-content:center;font-size:14px;color:#333;cursor:ew-resize;' +
+            'user-select:none;">◀▶</div>',
+          iconSize: [30, 30],
+          iconAnchor: [15, 15],
+        });
+        const marker = L.marker([midLat, lng], { icon, draggable: true, keyboard: false, zIndexOffset: 1000 });
+        marker.on('dragstart', () => { this.aoiCompareDragging = true; });
+        marker.on('drag', () => {
+          const cur = useMapLayersStore.getState();
+          const g = cur.aoiTimelineAoiId ? cur.layers[cur.aoiTimelineAoiId]?.aoiGeometry : undefined;
+          const b = g ? this.aoiRingBbox(g) : null;
+          if (!b) return;
+          const [w, s, e, n] = b;
+          const ll = marker.getLatLng();
+          const clamped = Math.min(e, Math.max(w, ll.lng));
+          // Horizontal-only: pin the handle to the AOI's vertical midpoint.
+          marker.setLatLng([(s + n) / 2, clamped]);
+          cur.setAoiComparePos(e > w ? (clamped - w) / (e - w) : 0.5);
+        });
+        marker.on('dragend', () => { this.aoiCompareDragging = false; this.syncAoiCompare(); });
+        this.aoiCompareHandle = marker.addTo(map);
+      } else if (!this.aoiCompareDragging) {
+        this.aoiCompareHandle.setLatLng([midLat, lng]);
+      }
+    }
+
+    // Re-run every AOI clip-path (compare on/off, divider moved, side flipped).
+    this.aoiClipListeners.forEach((fn) => fn());
   }
 
   private extractExteriorRing(geometry: GeoJSONGeometry): [number, number][] {
@@ -1365,6 +1679,12 @@ export class MapManager {
         (this.map as any).off('viewreset zoomend', fn);
       }
       this.aoiClipListeners.delete(layerId);
+    }
+    const zs = this.aoiClipZoomStartListeners.get(layerId);
+    if (zs) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      if (this.map) (this.map as any).off('zoomstart', zs);
+      this.aoiClipZoomStartListeners.delete(layerId);
     }
   }
 

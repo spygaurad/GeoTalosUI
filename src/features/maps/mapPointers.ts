@@ -101,6 +101,7 @@ export function getPointerType(layerType: LayerType, sourceType?: LayerSourceTyp
     'tracking': 'tracking',
     'alert': 'alert',
     'aoi': 'annotation',           // AOI uses annotation pointer style
+    'reference': 'dataset-vector',
   };
 
   if (layerType === 'dataset' && sourceType === 'stac_item') {

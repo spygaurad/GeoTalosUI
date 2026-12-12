@@ -1,7 +1,13 @@
-export type LayerType = 'dataset' | 'annotation' | 'tracking' | 'alert' | 'aoi';
+import type {
+  ReferenceLayerDefaultStyle,
+  ReferenceLayerFilter,
+  ReferenceLayerSource,
+} from '@/lib/api/reference-layers';
+
+export type LayerType = 'dataset' | 'annotation' | 'tracking' | 'alert' | 'aoi' | 'reference';
 
 /** Source types matching the backend API (ui-leaflet-integration-guide §11) */
-export type LayerSourceType = 'dataset' | 'stac_item' | 'tile_service' | 'annotation_set';
+export type LayerSourceType = 'dataset' | 'stac_item' | 'tile_service' | 'annotation_set' | 'reference_layer';
 
 export interface LayerStyle {
   color: string;
@@ -65,6 +71,53 @@ export const DEFAULT_TILE_SERVICE_STYLE: LayerStyle = {
   radius: 6,
 };
 
+/** Public reference layers: read-only, global. Drawn as thin outlines with a light fill. */
+export const DEFAULT_REFERENCE_STYLE: LayerStyle = {
+  color: '#0e7490',
+  fillColor: '#22d3ee',
+  fillOpacity: 0.25,
+  weight: 1,
+  radius: 3,
+};
+
+/** Heatmap of a reference layer, drawn from its point tileset (project style mode "heatmap"). */
+export interface ReferenceHeatmapConfig {
+  tileUrl: string;
+  layerName: string;
+  colour: string;
+  opacity: number;
+  radius: number;
+  weighted: boolean;
+  weightRef?: number;
+  countRef?: number;
+}
+
+/** What the panels show about a reference layer (from GET /reference-layers). */
+export interface ReferenceLayerMeta {
+  referenceLayerId: string;
+  /** Registry name, e.g. "mrds" */
+  name: string;
+  title: string;
+  description: string | null;
+  attribution: string | null;
+  license: string | null;
+  sourceUrl: string | null;
+  /** mvt for vector tiles; png/jpeg/webp/avif for raster */
+  format: string;
+  geometryType: string | null;
+  /** Layer ids inside the vector tiles — each needs a style entry to be drawn. */
+  vectorLayerIds: string[];
+  /** Attribute name -> type ("String" | "Number" | "Boolean"), merged over vector layers. */
+  fields: Record<string, string>;
+  /** The catalog's default style; its colour rules apply while the layer keeps that colour. */
+  defaultStyle?: ReferenceLayerDefaultStyle | null;
+  source?: ReferenceLayerSource | null;
+  /** The project's attribute filter (project_layers): other features are not drawn. */
+  filter?: ReferenceLayerFilter | null;
+  /** Set when the project shows this layer as a heatmap. */
+  heatmap?: ReferenceHeatmapConfig | null;
+}
+
 /** Band selection for RGB rendering — indices are 1-based band numbers */
 export interface BandSelection {
   r: number;
@@ -116,6 +169,8 @@ export interface LayerConfig {
   stacItemId?: string;
   /** For annotation_set layers — the backend annotation set ID */
   annotationSetId?: string;
+  /** For reference layers — registry id and what the panels show. */
+  reference?: ReferenceLayerMeta;
   /** Per-class styles for annotation_set layers. Keyed by class_id. */
   classStyles?: Record<string, { fillColor: string; strokeColor: string; strokeWidth: number; fillOpacity: number }>;
   /** True when this annotation_set layer is a raster segmentation mask (TiTiler rendering). */
@@ -185,6 +240,20 @@ export interface AoiTimelineFrame {
   }>;
   /** Precomputed from items[] for fast annotation-set visibility lookup */
   stacItemIds: string[];
+}
+
+/** What one side of the AOI compare slider is showing for the current frame. */
+export interface AoiCompareSideStatus {
+  /** Display name of the source (dataset or basemap). */
+  label: string;
+  /** 'matched' = item within a day of the frame date; 'near' = within 45 days; 'far' = more than
+   *  45 days away (still shown — the user chose it); 'pinned' = the user picked this exact item;
+   *  'none' = the dataset has no item; 'basemap' = the basemap itself. */
+  state: 'matched' | 'near' | 'far' | 'pinned' | 'none' | 'basemap';
+  /** Datetime of the item being shown (null for basemap / none). */
+  datetime: string | null;
+  /** Signed days between the item and the frame date (null for basemap / none). */
+  deltaDays: number | null;
 }
 
 export interface PendingAnnotation {

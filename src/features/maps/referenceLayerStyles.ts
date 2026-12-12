@@ -48,7 +48,7 @@ export function referenceLayerLegend(
 }
 
 /** Drawn for features a filter leaves out (VectorGrid has no "skip this feature"). */
-const HIDDEN: VectorStyle = { weight: 0, color: 'transparent', opacity: 0, fill: false, fillOpacity: 0, radius: 0 };
+export const HIDDEN: VectorStyle = { weight: 0, color: 'transparent', opacity: 0, fill: false, fillOpacity: 0, radius: 0 };
 
 /** Does a feature pass the project's filter? Every listed attribute must match. */
 export function passesFilter(filter: ReferenceLayerFilter, p?: Record<string, unknown>): boolean {
@@ -102,10 +102,17 @@ function unfilteredStyle(
   return (p) => {
     let style = { colour, weight: base.weight };
     for (const rule of rules) {
-      const value = p?.[rule.field];
-      const hit = rule.pattern ? !rule.pattern.test(String(value ?? '')) : value === rule.equals;
+      const hit = ruleHits(rule, rule.pattern, p);
       if (hit) style = { colour: rule.colour ?? style.colour, weight: rule.weight ?? style.weight };
     }
     return draw(style.colour, style.weight);
   };
+}
+
+type StyleRule = NonNullable<ReferenceLayerDefaultStyle['rules']>[number];
+
+/** Does a colour rule apply to this feature? `pattern` is the compiled `not_match`. */
+export function ruleHits(rule: StyleRule, pattern: RegExp | null, p?: Record<string, unknown>): boolean {
+  const value = p?.[rule.field];
+  return pattern ? !pattern.test(String(value ?? '')) : value === rule.equals;
 }

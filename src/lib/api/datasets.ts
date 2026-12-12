@@ -107,17 +107,20 @@ export interface ItemTileConfigResponse {
 export interface MapLayerCreatePayload {
   name: string;
   layer_type: 'raster' | 'vector' | 'annotation';
-  source_type: 'dataset' | 'stac_item' | 'tile_service' | 'annotation_set';
+  source_type: 'dataset' | 'stac_item' | 'tile_service' | 'annotation_set' | 'reference_layer';
   // Exactly ONE of these must be set based on source_type:
   // - dataset: requires dataset_id
   // - stac_item: requires stac_item_id (NO dataset_id)
   // - tile_service: requires tile_service_url
   // - annotation_set: requires annotation_set_id
+  // - reference_layer: requires reference_layer_id
   dataset_id?: string;
   stac_item_id?: string;
   tile_service_url?: string;
   annotation_set_id?: string;
+  reference_layer_id?: string;
   source_config?: Record<string, unknown>;
+  style_override?: Record<string, unknown>;
   opacity?: number;
   visible?: boolean;
   z_index?: number;
@@ -132,8 +135,10 @@ export interface MapLayerRead {
   dataset_id: string | null;
   stac_item_id: string | null;
   annotation_set_id: string | null;
+  reference_layer_id?: string | null;
   tile_service_url: string | null;
   source_config: Record<string, unknown> | null;
+  style_override?: Record<string, unknown> | null;
   opacity: number;
   visible: boolean;
   z_index: number;
@@ -294,7 +299,7 @@ export const datasetsApi = {
   updateMapLayer: (
     mapId: string,
     layerId: string,
-    data: Partial<Pick<MapLayerRead, 'visible' | 'opacity'>>,
+    data: Partial<Pick<MapLayerRead, 'visible' | 'opacity' | 'style_override'>>,
   ) =>
     apiClient
       .patch(EP.maps.layerDetail(mapId, layerId), { json: data })

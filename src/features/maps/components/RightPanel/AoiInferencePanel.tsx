@@ -2041,15 +2041,15 @@ function TrainHeadPanel({ mapId, defaultAoiId }: { mapId?: string; defaultAoiId?
           fontSize: 10, fontWeight: 700, letterSpacing: '0.08em',
           textTransform: 'uppercase', color: MC.sectionLabel,
         }}>
-          Train Head
+          Train Model
         </span>
       </button>
-      <InfoTip text="Trains a small head on a frozen, shared DINOv2 backbone — one head per class, well-suited to classes with few verified examples. Uses every tracked AOI this class has exhaustively-labeled annotations in, unless you restrict it to one AOI below." />
+      <InfoTip text="Trains a model on your verified annotations. DINOv2 models (detector, classifier, segmenter) put a small head on a DINOv2 backbone, kept frozen or adapted with LoRA — one per class, well-suited to classes with few verified examples. A YOLO detector is one model for several classes. Uses every tracked AOI this class has exhaustively-labeled annotations in, unless you restrict it to one AOI below." />
       </div>
 
       {open && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 6 }}>
-          <Field label="Head type" hint="Detector draws a box per object. Classifier confirms the class is in a tile and tolerates partial labels, so use it first to scan an AOI, then train a detector once labelling is closer to exhaustive. Segmenter outlines each object and needs masks. YOLO detector is one model for several classes: it trains in two stages and you can add classes to it later.">
+          <Field label="Model type" hint="Detector draws a box per object. Classifier confirms the class is in a tile and tolerates partial labels, so use it first to scan an AOI, then train a detector once labelling is closer to exhaustive. Segmenter outlines each object and needs masks. YOLO detector is one model for several classes: it trains in two stages and you can add classes to it later.">
             <select
               value={task}
               onChange={(e) => setTask(e.target.value as 'detect' | 'classify' | 'segment' | 'yolo')}
@@ -2082,7 +2082,7 @@ function TrainHeadPanel({ mapId, defaultAoiId }: { mapId?: string; defaultAoiId?
           </Field>
 
           {collectionId && (
-            <Field label="Class" hint="One head per class.">
+            <Field label="Class" hint="DINOv2 models are trained for one class. For a YOLO detector, add more classes in the review step.">
               {loadingClasses ? (
                 <p style={{ fontSize: 10, color: MC.textMuted, margin: 0 }}>Loading…</p>
               ) : classes.length === 0 ? (
@@ -2126,7 +2126,7 @@ function TrainHeadPanel({ mapId, defaultAoiId }: { mapId?: string; defaultAoiId?
               )}
               {result?.training_triggered && (
                 <p style={{ fontSize: 10, color: '#16a34a', margin: 0 }}>
-                  Head trained + registered
+                  Model trained + registered
                   {result.eval_result?.ap50 != null ? ` · AP50 ${result.eval_result.ap50.toFixed(2)}` : ''}
                   {result.eval_result?.accuracy != null ? ` · accuracy ${result.eval_result.accuracy.toFixed(2)}` : ''}
                   {result.eval_result?.f1 != null ? ` · F1 ${result.eval_result.f1.toFixed(2)}` : ''} ·{' '}
