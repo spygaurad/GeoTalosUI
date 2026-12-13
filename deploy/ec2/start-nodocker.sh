@@ -9,8 +9,12 @@
 set -euo pipefail
 ROOT=${ROOT:-$HOME/geotalos}
 for s in geotalos-ui geotalos-proxy; do tmux kill-session -t "$s" 2>/dev/null || true; done
+# Closing a session does not always stop the process inside it, and Caddy shares its port
+# (SO_REUSEPORT), so a leftover one would keep serving the old config next to the new one.
+pkill -u "$USER" -x caddy 2>/dev/null || true
+pkill -u "$USER" -f '^next-server' 2>/dev/null || true
 [ "${1:-}" = stop ] && { echo stopped; exit 0; }
-sleep 1  # let the tmux server exit if those were its last sessions
+sleep 1  # let the tmux server exit if those were its last sessions, and the ports free up
 mkdir -p "$ROOT/logs"
 MODE=${MODE:-$([ -f "$ROOT/current/server.js" ] && echo prod || echo dev)}
 

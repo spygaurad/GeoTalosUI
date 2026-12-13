@@ -92,6 +92,12 @@ http {
         }
 
         # ── Backend API ──────────────────────────────────────────────────────
+        # The backend's Clerk webhook relay is only for the Next.js server, which calls the
+        # backend directly. (The browser-facing Clerk webhook is /api/webhooks/clerk on Next.js.)
+        location ^~ /api/v1/webhooks/ {
+            return 404;
+        }
+
         # Public reference-layer tiles: identical for everyone, cached here.
         location ~ ^/api/v1/reference-layers/[a-z0-9_]+/tiles/ {
             include /etc/nginx/snippets/proxy-headers.conf;

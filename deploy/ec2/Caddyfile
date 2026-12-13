@@ -29,6 +29,12 @@
 		-Server
 	}
 
+	# The backend's Clerk webhook relay is only for the Next.js server, which calls the
+	# backend directly. (The browser-facing Clerk webhook is /api/webhooks/clerk on Next.js.)
+	handle /api/v1/webhooks/* {
+		respond 404
+	}
+
 	@storage path_regexp ^/(org-[0-9a-f-]{36}|awakeforest-exports|awakeforest-jobs)/
 	handle @storage {
 		# Caddy keeps the Host header, so MinIO's presigned signature matches.
