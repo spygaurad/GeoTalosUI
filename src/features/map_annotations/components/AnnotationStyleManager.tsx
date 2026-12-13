@@ -61,7 +61,7 @@ export function AnnotationStyleManager({
       });
       toast.success('Class color updated');
       setEditingClassId(null);
-    } catch (error) {
+    } catch {
       toast.error('Failed to update class color');
     }
   };

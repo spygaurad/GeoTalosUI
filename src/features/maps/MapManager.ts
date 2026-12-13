@@ -275,7 +275,7 @@ export class MapManager {
         const pane = map.createPane('awakeforest-pointers');
         (pane as HTMLElement).style.zIndex = '200';
       }
-    } catch (e) {
+    } catch {
       // Pane creation might fail during early initialization
     }
   }
