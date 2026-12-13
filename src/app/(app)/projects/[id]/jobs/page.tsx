@@ -5,7 +5,7 @@ import { useQueries } from '@tanstack/react-query';
 import { Briefcase, CheckCircle2, XCircle, Loader2, Clock, Ban } from 'lucide-react';
 import { qk } from '@/lib/query-keys';
 import { jobsApi } from '@/lib/api/jobs';
-import { useJobStore } from '@/store/jobStore';
+import { useJobStore } from '@/stores/jobStore';
 import type { Job, JobStatus } from '@/types/common';
 
 interface PageProps {

@@ -1,7 +1,10 @@
 import { auth } from '@clerk/nextjs/server';
 import { NextResponse } from 'next/server';
 
-const BACKEND_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8011/api/v1';
+// Server-side calls go straight to the backend on the private network when
+// BACKEND_INTERNAL_URL is set (deploy/ec2), instead of back out through the public proxy.
+const BACKEND_URL =
+  process.env.BACKEND_INTERNAL_URL ?? process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8011/api/v1';
 
 /**
  * POST /api/auth/sync

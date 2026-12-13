@@ -1,0 +1,52 @@
+# GeoTalos frontend on the EC2 test server: nginx on the public port, two UI containers
+# behind it. The backend runs on lovelace (private network); see README.md.
+#
+#   docker compose --env-file runtime.env up -d
+name: geotalos-web
+
+x-ui: &ui
+  image: geotalos-ui:${UI_TAG:-current}
+  restart: unless-stopped
+  env_file: runtime.env
+  mem_limit: 640m
+  read_only: true
+  tmpfs:
+    - /tmp
+    - /app/.next/cache
+  security_opt:
+    - no-new-privileges:true
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+services:
+  ui-a: *ui
+  ui-b: *ui
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on: [ui-a, ui-b]
+    ports:
+      - "${PUBLIC_PORT:-4170}:80"
+    environment:
+      NGINX_ENVSUBST_OUTPUT_DIR: /etc/nginx
+      BACKEND_HOST: ${BACKEND_HOST:?set BACKEND_HOST in runtime.env}
+      BACKEND_API_PORT: ${BACKEND_API_PORT:-8010}
+      BACKEND_STORAGE_PORT: ${BACKEND_STORAGE_PORT:-8011}
+    volumes:
+      - ./nginx.conf.template:/etc/nginx/templates/nginx.conf.template:ro
+      - ./snippets:/etc/nginx/snippets:ro
+      - nginx-cache:/var/cache/nginx
+      - ./logs:/var/log/nginx
+    mem_limit: 256m
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/nginx-health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  nginx-cache:

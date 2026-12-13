@@ -1,0 +1,12 @@
+.git
+node_modules
+.next
+out
+coverage
+*.log
+.env
+.env.*
+!.env.example
+deploy/ec2/*.env
+Dockerfile
+.dockerignore

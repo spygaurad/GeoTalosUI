@@ -333,9 +333,6 @@ export const EP = {
       `tiles/mosaic/${searchId}/${z}/${x}/${y}.${fmt}`,
     multiDatasetTileJson: 'tiles/mosaic/multi-dataset/tilejson',
     multiItemTileJson: 'tiles/mosaic/multi-item/tilejson',
-    // Legacy
-    stacTile: (z: number, x: number, y: number, fmt: string) =>
-      `tiles/stac/${z}/${x}/${y}.${fmt}`,
   },
 
   basemaps: {
